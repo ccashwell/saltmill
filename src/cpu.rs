@@ -63,7 +63,7 @@ pub const MAX_THREADS: usize = 256;
 
 /// Candidates between checks of the stop flag and updates of the shared
 /// counter, keeping both off the innermost loop.
-const CHUNK: u64 = 1 << 14;
+const CHUNK: u64 = 1 << 12;
 
 /// Start one miner per index on the session, all searching under `tag`.
 /// A thread's index selects its stripe of the counter space, so indices

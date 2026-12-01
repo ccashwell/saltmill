@@ -40,6 +40,11 @@ objc2-metal = { version = "0.3", default-features = false, features = [
 # OpenCL GPU backend for non-Apple GPUs (needs an OpenCL ICD loader at link time)
 opencl = ["dep:ocl"]
 
+# the tests mine for real, and unoptimized SIMD intrinsics are slow enough
+# that a short benchmark window can pass before a thread reports any work
+[profile.dev]
+opt-level = 2
+
 [profile.release]
 opt-level = 3
 lto = "fat"
