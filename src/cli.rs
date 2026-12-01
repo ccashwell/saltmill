@@ -24,8 +24,14 @@ use std::path::PathBuf;
 #[command(name = "saltmill", version, verbatim_doc_comment)]
 pub struct Args {
     /// How the contract is created
-    #[arg(short, long, value_enum, help_heading = "Derivation")]
-    pub scheme: Scheme,
+    #[arg(
+        short,
+        long,
+        value_enum,
+        required_unless_present = "bench",
+        help_heading = "Derivation"
+    )]
+    pub scheme: Option<Scheme>,
 
     /// The contract that executes CREATE2. Defaults to CreateX with the
     /// CreateX guard; required otherwise
@@ -108,6 +114,25 @@ pub struct Args {
     /// another's (hex, up to 4 bytes) instead of drawing them at random
     #[arg(long, value_name = "HEX", value_parser = parse_seed, help_heading = "Run")]
     pub seed: Option<u32>,
+
+    /// Measure the hash rate instead of mining: CREATE2 and CREATE3 on the
+    /// CPU, the GPU and both, for SECONDS each. --scheme and --compute
+    /// narrow what is measured; the other compute flags apply
+    #[arg(
+        long,
+        value_name = "SECONDS",
+        num_args = 0..=1,
+        default_missing_value = "10",
+        value_parser = clap::value_parser!(u64).range(1..=3600),
+        conflicts_with_all = [
+            "factory", "caller", "init_code_hash", "guard", "chain_id",
+            "proxy_init_code_hash", "prefix", "suffix", "hook_flags",
+            "leading_zero_bytes", "total_zero_bytes", "count", "time_limit",
+            "output", "check", "seed",
+        ],
+        help_heading = "Run"
+    )]
+    pub bench: Option<u64>,
 
     /// Print hits and errors only
     #[arg(short, long, help_heading = "Run")]
@@ -198,6 +223,15 @@ fn parse_threads(s: &str) -> Result<usize, String> {
     }
 }
 
+/// What `--bench` measures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BenchSpec {
+    /// how long each scheme runs on each processor
+    pub seconds: u64,
+    /// the one scheme to measure, or both
+    pub scheme: Option<Scheme>,
+}
+
 /// A validated run: what to derive, what to look for, and on what.
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -207,6 +241,7 @@ pub struct Config {
     pub time_limit: Option<u64>,
     pub output: Option<PathBuf>,
     pub check: Option<[u8; 32]>,
+    pub bench: Option<BenchSpec>,
     pub seed: Option<u32>,
     pub quiet: bool,
     pub compute: Compute,
@@ -227,6 +262,33 @@ impl Config {
     /// Validate the arguments: the derivation must be fully specified and
     /// free of flags that would be silently ignored.
     pub fn new(args: Args) -> Result<Self, String> {
+        let Some(scheme) = args.scheme.or(args.bench.map(|_| Scheme::Create2)) else {
+            return Err("--scheme is required".into());
+        };
+        if let Some(seconds) = args.bench {
+            // the derivation and the target are the benchmark's own
+            return Ok(Self {
+                plan: crate::bench::plan(scheme),
+                criteria: crate::bench::criteria(),
+                count: 1,
+                time_limit: None,
+                output: None,
+                check: None,
+                bench: Some(BenchSpec {
+                    seconds,
+                    scheme: args.scheme,
+                }),
+                seed: None,
+                quiet: args.quiet,
+                compute: args.compute,
+                threads: args.threads,
+                cpu_kernel: args.cpu_kernel,
+                backend: args.backend,
+                gpu_device: args.gpu_device,
+                gpu_batch_bits: args.gpu_batch_bits,
+            });
+        }
+
         let guard = match args.guard {
             Some(GuardArg::None) => Guard::None,
             Some(GuardArg::Createx) => Guard::CreateX {
@@ -236,7 +298,7 @@ impl Config {
             // would not deploy where the miner said
             None if args
                 .factory
-                .map_or(args.scheme == Scheme::Create3, |f| f == CREATEX) =>
+                .map_or(scheme == Scheme::Create3, |f| f == CREATEX) =>
             {
                 Guard::CreateX {
                     chain_id: args.chain_id,
@@ -267,7 +329,7 @@ impl Config {
             }
         };
 
-        let init_code_hash = match args.scheme {
+        let init_code_hash = match scheme {
             Scheme::Create2 => {
                 if args.proxy_init_code_hash.is_some() {
                     return Err("--proxy-init-code-hash only applies to --scheme create3".into());
@@ -321,12 +383,13 @@ impl Config {
         }
 
         Ok(Self {
-            plan: Plan::new(args.scheme, guard, factory, caller, init_code_hash),
+            plan: Plan::new(scheme, guard, factory, caller, init_code_hash),
             criteria,
             count: args.count,
             time_limit: args.time_limit,
             output: args.output,
             check: args.check,
+            bench: None,
             seed: args.seed,
             quiet: args.quiet,
             compute: args.compute,
@@ -529,5 +592,33 @@ mod tests {
         assert!(with(&["--seed", "123456789"]).is_err());
         // inputs are flags, never positionals
         assert!(config(&[FACTORY]).is_err());
+    }
+
+    #[test]
+    fn bench_needs_no_derivation_and_refuses_one() {
+        let all = config(&["--bench"]).unwrap();
+        assert_eq!(
+            all.bench,
+            Some(BenchSpec {
+                seconds: 10,
+                scheme: None
+            })
+        );
+        assert_eq!(all.compute, Compute::Auto);
+
+        let narrowed = config(&["--bench", "3", "-s", "create3", "--compute", "gpu"]).unwrap();
+        assert_eq!(
+            narrowed.bench,
+            Some(BenchSpec {
+                seconds: 3,
+                scheme: Some(Scheme::Create3)
+            })
+        );
+        assert_eq!(narrowed.compute, Compute::Gpu);
+
+        assert!(config(&["--bench", "--prefix", "00"]).is_err());
+        assert!(config(&["--bench", "--count", "2"]).is_err());
+        assert!(config(&["--bench", "0"]).is_err());
+        assert!(config(&["--prefix", "00"]).is_err());
     }
 }

@@ -109,6 +109,11 @@ impl Session {
         }
     }
 
+    /// The miners described so far, in the order they were first set.
+    pub fn miners(&self) -> Vec<(&'static str, String)> {
+        self.state.lock().unwrap().miners.clone()
+    }
+
     /// Record `n` candidates tried.
     pub fn add_tried(&self, n: u64) {
         self.tried.fetch_add(n, Ordering::Relaxed);

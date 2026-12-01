@@ -7,6 +7,7 @@
 
 #![deny(unused_must_use, rust_2018_idioms)]
 
+pub mod bench;
 pub mod cli;
 pub mod cpu;
 pub mod gpu;
@@ -29,6 +30,9 @@ use std::time::{Duration, Instant};
 pub fn run(config: Config) -> Result<Vec<Hit>, String> {
     if let Some(salt) = config.check {
         return check(&config, salt).map(|hit| vec![hit]);
+    }
+    if let Some(spec) = config.bench {
+        return bench::run(&config, spec).map(|()| Vec::new());
     }
 
     let output = match &config.output {
@@ -55,10 +59,50 @@ pub fn run(config: Config) -> Result<Vec<Hit>, String> {
         output,
         mode,
     ));
+    let limit = config.time_limit.map(|secs| Limit {
+        window: Duration::from_secs(secs),
+        after_startup: false,
+    });
+    let timed_out = mine(&config, &session, limit)?.is_some();
+    let hits = session.finish()?;
+    if timed_out && (hits.len() as u64) < config.count {
+        return Err(format!(
+            "time limit reached with {} of {} hits",
+            hits.len(),
+            config.count
+        ));
+    }
+    Ok(hits)
+}
+
+/// A limit on how long a run may mine.
+pub(crate) struct Limit {
+    pub window: Duration,
+    /// Start the clock only once every miner is hashing, so a measurement
+    /// does not include the GPU kernel's compile time.
+    pub after_startup: bool,
+}
+
+/// What a run got through while its limit's clock ran.
+pub(crate) struct Measured {
+    pub tried: u64,
+    pub elapsed: Duration,
+}
+
+/// Start the miners a configuration asks for and keep the session's display
+/// and stop conditions live until the run ends. Returns the work done under
+/// the limit when the limit is what ended it; the caller finishes the
+/// session.
+pub(crate) fn mine(
+    config: &Config,
+    session: &Arc<Session>,
+    limit: Option<Limit>,
+) -> Result<Option<Measured>, String> {
     let (cpu_tag, gpu_tag) = tags(&config.plan, config.seed)?;
-    let deadline = config
-        .time_limit
-        .map(|secs| Instant::now() + Duration::from_secs(secs));
+    let mut clock = match &limit {
+        Some(limit) if !limit.after_startup => Some((Instant::now(), 0)),
+        _ => None,
+    };
     let mut miners = Vec::new();
 
     let try_gpu = match config.compute {
@@ -83,12 +127,7 @@ pub fn run(config: Config) -> Result<Vec<Hit>, String> {
         cpu_threads = config
             .threads
             .unwrap_or((cores - try_gpu as usize).clamp(1, cpu::MAX_THREADS));
-        miners.extend(cpu::spawn(
-            &session,
-            0..cpu_threads,
-            cpu_tag.clone(),
-            kernel,
-        ));
+        miners.extend(cpu::spawn(session, 0..cpu_threads, cpu_tag.clone(), kernel));
         session.set_miner("cpu", cpu_label(cpu_threads, kernel));
     }
 
@@ -114,7 +153,7 @@ pub fn run(config: Config) -> Result<Vec<Hit>, String> {
         }
     }
 
-    let mut timed_out = false;
+    let mut measured = None;
     loop {
         // the GPU reports in once its kernel has compiled and passed the
         // self-test; until then the loop keeps the display and the stop
@@ -144,7 +183,7 @@ pub fn run(config: Config) -> Result<Vec<Hit>, String> {
                     // the core held back for the GPU goes to the CPU miner
                     if config.threads.is_none() && cpu_threads < cores.min(cpu::MAX_THREADS) {
                         let extra = cpu_threads..cpu_threads + 1;
-                        miners.extend(cpu::spawn(&session, extra, cpu_tag.clone(), kernel));
+                        miners.extend(cpu::spawn(session, extra, cpu_tag.clone(), kernel));
                         cpu_threads += 1;
                         session.set_miner("cpu", cpu_label(cpu_threads, kernel));
                     }
@@ -156,10 +195,21 @@ pub fn run(config: Config) -> Result<Vec<Hit>, String> {
         if session.stopped() {
             break;
         }
-        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-            timed_out = true;
-            session.stop();
-            break;
+        if let Some(limit) = &limit {
+            match clock {
+                None if gpu_starting.is_none() => clock = Some((Instant::now(), session.tried())),
+                Some((since, before)) if since.elapsed() >= limit.window => {
+                    // sampled before the stop: a GPU dispatch in flight still
+                    // lands its whole batch afterwards
+                    measured = Some(Measured {
+                        tried: session.tried() - before,
+                        elapsed: since.elapsed(),
+                    });
+                    session.stop();
+                    break;
+                }
+                _ => {}
+            }
         }
         session.tick();
         std::thread::sleep(Duration::from_millis(20));
@@ -171,15 +221,7 @@ pub fn run(config: Config) -> Result<Vec<Hit>, String> {
             session.fail("a mining thread panicked".into());
         }
     }
-    let hits = session.finish()?;
-    if timed_out && (hits.len() as u64) < config.count {
-        return Err(format!(
-            "time limit reached with {} of {} hits",
-            hits.len(),
-            config.count
-        ));
-    }
-    Ok(hits)
+    Ok(measured)
 }
 
 /// Print the address one salt deploys to.

@@ -157,3 +157,27 @@ fn time_limit_fails_a_run_that_finds_too_few_hits() {
         .unwrap_err()
         .contains("time limit reached with 0 of 1"));
 }
+
+#[test]
+fn bench_measures_a_rate_without_mining_for_a_target() {
+    let args = Args::try_parse_from([
+        "saltmill",
+        "--bench",
+        "1",
+        "--scheme",
+        "create3",
+        "--compute",
+        "cpu",
+        "--threads",
+        "2",
+        "--quiet",
+    ])
+    .unwrap();
+    let config = Config::new(args).unwrap();
+    let cells = saltmill::bench::measure(&config, config.bench.unwrap()).unwrap();
+    assert_eq!(cells.len(), 1);
+    assert!(*cells[0].rate.as_ref().unwrap() > 0.0);
+    assert_eq!(cells[0].miners.len(), 1);
+    // through the binary's entry point a benchmark yields no hits
+    assert!(saltmill::run(config).unwrap().is_empty());
+}
