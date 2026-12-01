@@ -154,12 +154,78 @@ impl fmt::Display for Pattern {
     }
 }
 
-/// The full hit test: the pattern, and optionally at least this many zero
-/// bytes anywhere in the address.
+/// The letter case some of an address's hex characters must have in its
+/// EIP-55 checksummed form. Bit `i` of each word is character `i` of the 40
+/// (0 is the first).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Case {
+    /// characters whose case is fixed; each is a letter the pattern fixes
+    checked: u64,
+    /// which of those must be capitals
+    upper: u64,
+}
+
+impl Case {
+    /// The case of the letters in a prefix pattern as it was typed.
+    pub fn from_prefix(pattern: &str) -> Self {
+        Self::at(pattern.strip_prefix("0x").unwrap_or(pattern), 0)
+    }
+
+    /// The case of the letters in a suffix pattern as it was typed.
+    pub fn from_suffix(pattern: &str) -> Self {
+        let pattern = pattern.strip_prefix("0x").unwrap_or(pattern);
+        Self::at(pattern, 40usize.saturating_sub(pattern.len()))
+    }
+
+    fn at(pattern: &str, start: usize) -> Self {
+        let mut case = Self::default();
+        for (i, c) in pattern.chars().enumerate().take(40 - start) {
+            if c.is_ascii_alphabetic() {
+                case.checked |= 1 << (start + i);
+                case.upper |= (c.is_ascii_uppercase() as u64) << (start + i);
+            }
+        }
+        case
+    }
+
+    /// Combine two cases, requiring agreement where both fix a character.
+    pub fn merge(self, other: Self) -> Result<Self, String> {
+        if (self.upper ^ other.upper) & self.checked & other.checked != 0 {
+            return Err(
+                "conflicting patterns: the prefix and the suffix disagree on a letter's case"
+                    .into(),
+            );
+        }
+        Ok(Self {
+            checked: self.checked | other.checked,
+            upper: self.upper | other.upper,
+        })
+    }
+
+    /// Whether no character's case is fixed.
+    pub fn is_empty(&self) -> bool {
+        self.checked == 0
+    }
+
+    /// How many characters have their case fixed; each halves the hits.
+    pub fn letters(&self) -> u32 {
+        self.checked.count_ones()
+    }
+
+    /// Whether the address's checksummed form has this case. Costs a hash,
+    /// so it is the last test applied to a candidate.
+    pub fn matches(&self, address: &[u8; 20]) -> bool {
+        self.checked == 0 || (crate::keccak::capitals(address) ^ self.upper) & self.checked == 0
+    }
+}
+
+/// The full hit test: the pattern, optionally at least this many zero bytes
+/// anywhere in the address, and optionally the case of its checksum letters.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Criteria {
     pub pattern: Pattern,
     pub total_zero_bytes: Option<u8>,
+    pub case: Case,
 }
 
 impl Criteria {
@@ -170,6 +236,13 @@ impl Criteria {
 
     #[inline]
     pub fn matches(&self, address: &[u8; 20]) -> bool {
+        self.matches_bits(address) && self.case.matches(address)
+    }
+
+    /// The part of the test the mining kernels apply: everything but the
+    /// checksum case, which they cannot see without another hash.
+    #[inline]
+    pub fn matches_bits(&self, address: &[u8; 20]) -> bool {
         if !self.pattern.matches(address) {
             return false;
         }
@@ -198,13 +271,28 @@ impl Criteria {
             let tail: f64 = ways[(min as usize).min(20)..].iter().sum();
             bits -= tail.log2();
         }
-        bits
+        // each letter is a capital in half of all checksums
+        bits + self.case.letters() as f64
     }
 }
 
 impl fmt::Display for Criteria {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.pattern)?;
+        let mut pattern = self.pattern.to_string();
+        if !self.case.is_empty() {
+            pattern = pattern
+                .chars()
+                .enumerate()
+                .map(|(i, c)| match i.checked_sub(2) {
+                    Some(i) if self.case.upper >> i & 1 == 1 => c.to_ascii_uppercase(),
+                    _ => c,
+                })
+                .collect();
+        }
+        write!(f, "{pattern}")?;
+        if !self.case.is_empty() {
+            write!(f, " (case-sensitive)")?;
+        }
         if let Some(min) = self.total_zero_bytes {
             write!(f, " with \u{2265}{min} zero bytes")?;
         }
@@ -346,6 +434,7 @@ mod tests {
         let criteria = Criteria {
             pattern: Pattern::from_leading_zero_bytes(2),
             total_zero_bytes: Some(4),
+            ..Default::default()
         };
         let mut address = [0x11u8; 20];
         address[0] = 0;
@@ -368,6 +457,7 @@ mod tests {
             Criteria {
                 pattern,
                 total_zero_bytes,
+                ..Default::default()
             }
             .difficulty_bits()
         };
@@ -385,6 +475,49 @@ mod tests {
         // a byte fixed to a non-zero value can never be one of the zeros
         let fixed = Pattern::exact(&[0x11; 20]);
         assert_eq!(bits(fixed, Some(1)), f64::INFINITY);
+    }
+
+    #[test]
+    fn case_follows_the_checksum_of_the_address() {
+        // `cast to-check-sum-address`: 0xc0ffee254729296a45a3885639AC7E10F9d54979
+        let address =
+            crate::keccak::parse_fixed::<20>("0xc0ffee254729296a45a3885639ac7e10f9d54979").unwrap();
+        assert!(Case::from_prefix("c0ffee").matches(&address));
+        assert!(Case::from_prefix("0xc0ffee").matches(&address));
+        assert!(!Case::from_prefix("C0ffee").matches(&address));
+        assert!(!Case::from_prefix("c0ffeE").matches(&address));
+        assert!(Case::from_suffix("AC7E10F9d54979").matches(&address));
+        assert!(!Case::from_suffix("F9D54979").matches(&address));
+        assert!(!Case::from_suffix("f9d54979").matches(&address));
+        // digits have no case
+        assert!(Case::from_prefix("0254").is_empty());
+        assert_eq!(Case::from_suffix("F9d54979").letters(), 2);
+
+        let both = Case::from_prefix("c0ffee")
+            .merge(Case::from_suffix("F9d54979"))
+            .unwrap();
+        assert_eq!(both.letters(), 7);
+        assert!(both.matches(&address));
+        let whole = "c0ffee254729296a45a3885639AC7E10F9d54979";
+        assert!(Case::from_prefix(whole)
+            .merge(Case::from_suffix(whole))
+            .is_ok());
+        assert!(Case::from_prefix(whole)
+            .merge(Case::from_suffix(&whole.to_lowercase()))
+            .is_err());
+
+        let criteria = Criteria {
+            pattern: Pattern::from_prefix(&parse_nibbles("c0ffee", "prefix").unwrap()),
+            total_zero_bytes: None,
+            case: Case::from_prefix("c0FFee"),
+        };
+        assert!(criteria.matches_bits(&address));
+        assert!(!criteria.matches(&address));
+        assert_eq!(criteria.difficulty_bits(), 24.0 + 5.0);
+        assert_eq!(
+            criteria.to_string(),
+            "0xc0FFeexxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx (case-sensitive)"
+        );
     }
 
     #[test]

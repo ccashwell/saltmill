@@ -146,6 +146,7 @@ mod tests {
         let criteria = Criteria {
             pattern: Pattern::from_prefix(&[0xa, 0xb]),
             total_zero_bytes: None,
+            ..Default::default()
         };
 
         for plan in all_plans() {

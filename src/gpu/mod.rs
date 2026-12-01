@@ -173,6 +173,7 @@ pub fn self_test(program: &mut dyn Program, plan: &Plan, tag: &[u8]) -> Result<(
     program.set_target(&target_words(&Criteria {
         pattern: Pattern::exact(&expected),
         total_zero_bytes: None,
+        ..Default::default()
     }))?;
     let found = program.dispatch(NONCE, GRID)?;
     if found.gids != [GID] {
@@ -369,6 +370,7 @@ mod tests {
         let target = target_words(&Criteria {
             pattern: Pattern::from_hook_flags(0x2400),
             total_zero_bytes: Some(6),
+            ..Default::default()
         });
         assert_eq!(target[..4], [0; 4]);
         assert_eq!(target[4], 0xff3f_0000);
@@ -414,10 +416,12 @@ mod tests {
         let prefix = Criteria {
             pattern: Pattern::from_prefix(&[0xc, 0x0, 0xd]),
             total_zero_bytes: None,
+            ..Default::default()
         };
         let suffix_and_zeros = Criteria {
             pattern: Pattern::from_suffix(&[0x7]),
             total_zero_bytes: Some(1),
+            ..Default::default()
         };
         for plan in all_plans() {
             let tag: Vec<u8> = (0..plan.tag_len() as u8).map(|i| 0xe1 + i).collect();
@@ -458,6 +462,7 @@ mod tests {
         let criteria = Criteria {
             pattern: Pattern::from_prefix(&[0x5]),
             total_zero_bytes: None,
+            ..Default::default()
         };
         let tag = vec![0u8; plan.tag_len()];
         let source = kernel_source(&plan.lane_job(&tag), device.flavor());

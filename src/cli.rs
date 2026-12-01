@@ -3,7 +3,7 @@
 use crate::cpu::{CpuKernel, MAX_THREADS};
 use crate::gpu::Backend;
 use crate::keccak::{keccak256, parse_fixed, parse_hex};
-use crate::pattern::{parse_nibbles, Criteria, Pattern, HOOK_FLAG_MASK};
+use crate::pattern::{parse_nibbles, Case, Criteria, Pattern, HOOK_FLAG_MASK};
 use crate::plan::{Guard, Plan, Scheme, CREATE3_PROXY_INIT_CODE, CREATEX};
 use clap::Parser;
 use std::path::PathBuf;
@@ -93,6 +93,11 @@ pub struct Args {
     #[arg(long, value_name = "HEX", help_heading = "Target")]
     pub suffix: Option<String>,
 
+    /// Match the letters of --prefix and --suffix in the case typed, against
+    /// the checksummed (EIP-55) form of the address
+    #[arg(long, help_heading = "Target")]
+    pub case_sensitive: bool,
+
     /// Uniswap v4 hook permission flags: address & 0x3fff must equal FLAGS
     /// exactly (hex or decimal)
     #[arg(long, value_name = "FLAGS", value_parser = parse_hook_flags, help_heading = "Target")]
@@ -146,7 +151,7 @@ pub struct Args {
         conflicts_with_all = [
             "factory", "caller", "init_code_hash", "init_code", "init_code_file",
             "artifact", "constructor_args", "guard", "chain_id",
-            "proxy_init_code_hash", "prefix", "suffix", "hook_flags",
+            "proxy_init_code_hash", "prefix", "suffix", "case_sensitive", "hook_flags",
             "leading_zero_bytes", "total_zero_bytes", "count", "time_limit",
             "output", "check", "seed",
         ],
@@ -414,9 +419,26 @@ impl Config {
         if let Some(count) = args.leading_zero_bytes {
             pattern = pattern.merge(Pattern::from_leading_zero_bytes(count as usize))?;
         }
+        let mut case = Case::default();
+        if args.case_sensitive {
+            if let Some(prefix) = &args.prefix {
+                case = case.merge(Case::from_prefix(prefix))?;
+            }
+            if let Some(suffix) = &args.suffix {
+                case = case.merge(Case::from_suffix(suffix))?;
+            }
+            if case.is_empty() {
+                return Err(
+                    "--case-sensitive needs a --prefix or --suffix with letters (a to f): \
+                     digits have no case"
+                        .into(),
+                );
+            }
+        }
         let criteria = Criteria {
             pattern,
             total_zero_bytes: args.total_zero_bytes.filter(|&n| n > 0),
+            case,
         };
         if args.check.is_none() {
             if criteria.is_empty() {
@@ -726,6 +748,18 @@ mod tests {
         let zeros = with(&["--leading-zero-bytes", "3", "--total-zero-bytes", "5"]).unwrap();
         assert_eq!(zeros.criteria.pattern.bits(), 24);
         assert_eq!(zeros.criteria.total_zero_bytes, Some(5));
+
+        let cased = with(&["--prefix", "C0ffee", "--suffix", "1D", "--case-sensitive"]).unwrap();
+        assert_eq!(cased.criteria.case.letters(), 6);
+        assert_eq!(cased.criteria.difficulty_bits(), 32.0 + 6.0);
+        assert!(with(&["--prefix", "C0ffee"])
+            .unwrap()
+            .criteria
+            .case
+            .is_empty());
+        assert!(with(&["--prefix", "1234", "--case-sensitive"])
+            .unwrap_err()
+            .contains("digits have no case"));
 
         assert!(with(&[]).unwrap_err().contains("no target given"));
         assert!(with(&["--prefix", "ff", "--leading-zero-bytes", "1"])

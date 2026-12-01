@@ -201,3 +201,38 @@ fn bench_measures_a_rate_without_mining_for_a_target() {
     // through the binary's entry point a benchmark yields no hits
     assert!(saltmill::run(config).unwrap().is_empty());
 }
+
+/// Capitals are matched on the host: the CPU miner checks them itself, and
+/// the GPU's candidates with the wrong case are passed over, not failed.
+#[test]
+fn case_sensitive_patterns_match_the_checksummed_address() {
+    for compute in ["cpu", "auto"] {
+        let hits = run(&[
+            "-s",
+            "create3",
+            "-c",
+            CALLER,
+            "--prefix",
+            "aB",
+            "--suffix",
+            "E0f",
+            "--case-sensitive",
+            "-n",
+            "2",
+            "--compute",
+            compute,
+            "--gpu-batch-bits",
+            "20",
+            "-q",
+        ])
+        .unwrap();
+        assert_eq!(hits.len(), 2);
+        for hit in hits {
+            let address = checksum(&hit.address);
+            assert!(
+                address.starts_with("0xaB") && address.ends_with("E0f"),
+                "{address}"
+            );
+        }
+    }
+}

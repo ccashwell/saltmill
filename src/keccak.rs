@@ -76,19 +76,25 @@ pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Which of an address's 40 hex characters EIP-55 capitalizes when they are
+/// letters: bit `i` is set for character `i` (0 is the first).
+pub fn capitals(address: &[u8; 20]) -> u64 {
+    let hash = keccak256(hex(address).as_bytes());
+    let mut capitals = 0u64;
+    for (i, byte) in hash[..20].iter().enumerate() {
+        capitals |= ((byte >> 7) as u64) << (2 * i);
+        capitals |= ((byte >> 3 & 1) as u64) << (2 * i + 1);
+    }
+    capitals
+}
+
 /// EIP-55 checksummed address with a `0x` prefix.
 pub fn checksum(address: &[u8; 20]) -> String {
-    let lower = hex(address);
-    let hash = keccak256(lower.as_bytes());
+    let capitals = capitals(address);
     let mut out = String::with_capacity(42);
     out.push_str("0x");
-    for (i, c) in lower.chars().enumerate() {
-        let nibble = if i % 2 == 0 {
-            hash[i / 2] >> 4
-        } else {
-            hash[i / 2] & 0x0f
-        };
-        out.push(if nibble >= 8 {
+    for (i, c) in hex(address).chars().enumerate() {
+        out.push(if capitals >> i & 1 == 1 {
             c.to_ascii_uppercase()
         } else {
             c

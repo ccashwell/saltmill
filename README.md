@@ -59,9 +59,12 @@ All targets given must hold at once.
 |---|---|
 | `--prefix <HEX>` | start with these hex characters (odd lengths allowed) |
 | `--suffix <HEX>` | end with these hex characters |
+| `--case-sensitive` | have the letters of `--prefix` and `--suffix` in the case typed, in its checksummed (EIP-55) form |
 | `--hook-flags <FLAGS>` | have `address & 0x3fff == FLAGS`, the 14 Uniswap v4 hook permission bits |
 | `--leading-zero-bytes <N>` | start with at least N zero bytes |
 | `--total-zero-bytes <N>` | contain at least N zero bytes anywhere |
+
+`--prefix C0FFEE --case-sensitive` finds `0xC0FFEE…` and passes over `0xc0FFee…`. Each letter doubles the work, because a checksum capitalizes a letter half the time. With very short patterns (under three characters) on the GPU some matches are lost: the GPU reports at most 64 candidates per batch before their case is checked.
 
 A v4 hook with `beforeSwap` and `afterSwap` and a vanity prefix:
 

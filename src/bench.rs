@@ -42,6 +42,7 @@ pub fn criteria() -> Criteria {
     Criteria {
         pattern: Pattern::exact(&[0xff; 20]),
         total_zero_bytes: None,
+        ..Default::default()
     }
 }
 

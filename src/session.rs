@@ -144,13 +144,18 @@ impl Session {
     /// than letting it keep mining with a kernel that cannot be trusted.
     pub fn submit(&self, salt: [u8; 32], source: &str) {
         let address = self.plan.address(&salt);
-        if !self.criteria.matches(&address) {
+        if !self.criteria.matches_bits(&address) {
             self.fail(format!(
                 "the {source} miner reported salt 0x{} but it derives {}, which does not match \
                  the target; this is a bug in that backend",
                 hex(&salt),
                 checksum(&address)
             ));
+            return;
+        }
+        // right bits, wrong capitals: the GPU kernel cannot see the checksum,
+        // so it reports these and they are passed over here
+        if !self.criteria.case.matches(&address) {
             return;
         }
 
@@ -427,6 +432,7 @@ mod tests {
         let criteria = Criteria {
             pattern: Pattern::from_suffix(&[0]),
             total_zero_bytes: None,
+            ..Default::default()
         };
         let plan = all_plans().remove(5);
         Session::new(plan, criteria, want, None, StatusMode::Quiet)
@@ -464,6 +470,23 @@ mod tests {
         assert!(session.stopped());
         let error = session.finish().unwrap_err();
         assert!(error.contains("gpu miner"), "{error}");
+    }
+
+    #[test]
+    fn submit_passes_over_a_salt_with_the_wrong_checksum_case() {
+        let mut session = session(1);
+        session.criteria.pattern = Pattern::from_suffix(&[0xa]);
+        let candidates: Vec<_> = salts(&session, true).take(40).collect();
+        let lower = |salt: &[u8; 32]| checksum(&session.plan.address(salt)).ends_with('a');
+        let wrong = *candidates.iter().find(|salt| !lower(salt)).unwrap();
+        let right = *candidates.iter().find(|salt| lower(salt)).unwrap();
+
+        session.criteria.case = crate::pattern::Case::from_suffix("a");
+        session.submit(wrong, "gpu");
+        assert!(!session.stopped());
+        session.submit(right, "gpu");
+        assert!(session.stopped());
+        assert_eq!(session.finish().unwrap()[0].salt, right);
     }
 
     #[test]
