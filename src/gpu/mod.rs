@@ -210,6 +210,7 @@ pub fn self_test(program: &mut dyn Program, plan: &Plan, tag: &[u8]) -> Result<(
 
 /// The layout every backend gives its input buffer after the nonce: the
 /// number of targets, then the targets.
+#[cfg(any(target_os = "macos", feature = "opencl"))]
 pub(crate) fn write_targets(words: &mut [u32], targets: &[Target]) -> Result<(), String> {
     if targets.is_empty() || targets.len() > MAX_TARGETS {
         return Err(format!(
