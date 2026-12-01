@@ -76,6 +76,7 @@ saltmill --scheme create2 --factory $FACTORY --init-code-hash $HASH --hook-flags
 | `--output <FILE>` | also append each hit to a file |
 | `--check <SALT>` | print the address a salt deploys to, and fail if it misses the target |
 | `--seed <HEX>` | fix the salt bytes that separate one run's search space from another's |
+| `--bench [SECONDS]` | measure the hash rate instead of mining (see [Performance](#performance)) |
 | `--quiet` | print hits and errors only |
 
 ### Verifying a salt
@@ -103,14 +104,23 @@ The CPU starts immediately and the GPU joins after its kernel compiles, about 1.
 
 ### Performance
 
-Measured on an Apple M4 Max laptop (14-core CPU, 40-core GPU) that was already warm, in millions of salts per second. A CREATE3 salt costs three hashes, so it runs at about a third of the CREATE2 rate.
+One `saltmill --bench` run on an Apple M4 Max laptop (14-core CPU, 40-core GPU), in millions of salts per second. A CREATE3 salt costs three hashes, so it runs at about a third of the CREATE2 rate.
 
 | | CPU (2-way SHA3 NEON) | GPU (Metal) | Hybrid |
 |---|---|---|---|
-| CREATE2 | ~155 | ~660 | ~650-700 |
-| CREATE3 via CreateX | ~50 | ~207 | ~140-200 |
+| CREATE2 | 142.1 | 711.3 | 723.8 |
+| CREATE3 via CreateX | 44.2 | 214.4 | 227.3 |
 
-The GPU and CPU share one power and thermal budget. Once the chassis is hot the GPU throttles, and adding the CPU can take as much from the GPU as it contributes: in back-to-back 15-second CREATE3 runs on a hot machine, hybrid averaged about 140 M/s against 150-160 M/s for `--compute gpu`. For long runs on a laptop, compare the two on your machine.
+Repeat runs on the same machine differ by up to about 10%, mostly with temperature. The GPU and CPU share one power and thermal budget: once the chassis is hot the GPU throttles, and adding the CPU can take as much from the GPU as it contributes. In back-to-back CREATE3 runs on a hot machine, hybrid has measured below `--compute gpu`.
+
+To measure your own machine:
+
+```sh
+saltmill --bench                                   # both schemes on CPU, GPU and hybrid, 10 s each
+saltmill --bench 30 --scheme create3 --compute gpu # one combination, for longer
+```
+
+The table goes to stdout as Markdown. Each combination is timed from the moment its miners are all hashing, so the GPU kernel's compile time is not counted. They run one after another, so the later ones meet a warmer machine; for a long run on a laptop, measure `gpu` and `hybrid` in separate invocations and use the faster.
 
 ## How the search space is laid out
 
