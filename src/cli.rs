@@ -2,7 +2,7 @@
 
 use crate::cpu::{CpuKernel, MAX_THREADS};
 use crate::gpu::Backend;
-use crate::keccak::{keccak256, parse_fixed};
+use crate::keccak::{keccak256, parse_fixed, parse_hex};
 use crate::pattern::{parse_nibbles, Criteria, Pattern, HOOK_FLAG_MASK};
 use crate::plan::{Guard, Plan, Scheme, CREATE3_PROXY_INIT_CODE, CREATEX};
 use clap::Parser;
@@ -46,9 +46,28 @@ pub struct Args {
     pub caller: Option<[u8; 20]>,
 
     /// keccak256 of the init code, constructor arguments included (CREATE2
-    /// only; a CREATE3 address does not depend on the init code)
+    /// only; a CREATE3 address does not depend on the init code). Or give
+    /// the init code itself with one of the next three flags
     #[arg(short, long, value_name = "HASH", value_parser = parse_fixed::<32>, help_heading = "Derivation")]
     pub init_code_hash: Option<[u8; 32]>,
+
+    /// The init code (creation bytecode) as hex, hashed for you
+    #[arg(long, value_name = "HEX", value_parser = parse_bytes, conflicts_with = "init_code_hash", help_heading = "Derivation")]
+    pub init_code: Option<Bytes>,
+
+    /// A file holding the init code as hex
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["init_code_hash", "init_code"], help_heading = "Derivation")]
+    pub init_code_file: Option<PathBuf>,
+
+    /// A Foundry or Hardhat build artifact (JSON) to take the init code from
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["init_code_hash", "init_code", "init_code_file"], help_heading = "Derivation")]
+    pub artifact: Option<PathBuf>,
+
+    /// ABI-encoded constructor arguments as hex (e.g. from `cast
+    /// abi-encode`), appended to the init code given by one of the three
+    /// flags above
+    #[arg(long, value_name = "HEX", value_parser = parse_bytes, conflicts_with = "init_code_hash", help_heading = "Derivation")]
+    pub constructor_args: Option<Bytes>,
 
     /// What the factory does to the salt before CREATE2. Defaults to
     /// `createx` when the factory is CreateX, `none` otherwise
@@ -125,7 +144,8 @@ pub struct Args {
         default_missing_value = "10",
         value_parser = clap::value_parser!(u64).range(1..=3600),
         conflicts_with_all = [
-            "factory", "caller", "init_code_hash", "guard", "chain_id",
+            "factory", "caller", "init_code_hash", "init_code", "init_code_file",
+            "artifact", "constructor_args", "guard", "chain_id",
             "proxy_init_code_hash", "prefix", "suffix", "hook_flags",
             "leading_zero_bytes", "total_zero_bytes", "count", "time_limit",
             "output", "check", "seed",
@@ -170,6 +190,15 @@ pub struct Args {
     /// time between dispatches but take longer to notice a stop
     #[arg(long, default_value_t = 26, value_name = "BITS", value_parser = clap::value_parser!(u32).range(10..=30), help_heading = "Compute")]
     pub gpu_batch_bits: u32,
+}
+
+/// Bytes given as hex. A named type because clap reads a bare `Vec<u8>`
+/// field as a flag that repeats.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Bytes(pub Vec<u8>);
+
+fn parse_bytes(s: &str) -> Result<Bytes, String> {
+    parse_hex(s).map(Bytes)
 }
 
 /// The salt transformation a factory applies.
@@ -334,14 +363,36 @@ impl Config {
                 if args.proxy_init_code_hash.is_some() {
                     return Err("--proxy-init-code-hash only applies to --scheme create3".into());
                 }
-                args.init_code_hash
-                    .ok_or("--init-code-hash is required with --scheme create2")?
+                match (args.init_code_hash, init_code(&args)?) {
+                    (Some(hash), _) => hash,
+                    (None, Some(mut code)) => {
+                        if let Some(Bytes(arguments)) = &args.constructor_args {
+                            code.extend(arguments);
+                        }
+                        keccak256(&code)
+                    }
+                    (None, None) if args.constructor_args.is_some() => {
+                        return Err("--constructor-args needs the init code they follow: \
+                             --init-code, --init-code-file or --artifact"
+                            .into());
+                    }
+                    (None, None) => {
+                        return Err("the init code is required with --scheme create2: \
+                             --init-code-hash, --init-code, --init-code-file or --artifact"
+                            .into());
+                    }
+                }
             }
             Scheme::Create3 => {
-                if args.init_code_hash.is_some() {
+                let given = args.init_code_hash.is_some()
+                    || args.init_code.is_some()
+                    || args.init_code_file.is_some()
+                    || args.artifact.is_some()
+                    || args.constructor_args.is_some();
+                if given {
                     return Err(
-                        "--init-code-hash does not apply to --scheme create3: the address does \
-                         not depend on the contract's init code"
+                        "the init code does not apply to --scheme create3: the address does \
+                         not depend on it"
                             .into(),
                     );
                 }
@@ -402,6 +453,58 @@ impl Config {
     }
 }
 
+/// The init code given directly, in a file or in a build artifact.
+fn init_code(args: &Args) -> Result<Option<Vec<u8>>, String> {
+    let read = |path: &PathBuf| {
+        std::fs::read_to_string(path).map_err(|e| format!("could not read {}: {e}", path.display()))
+    };
+    let code = if let Some(Bytes(code)) = &args.init_code {
+        code.clone()
+    } else if let Some(path) = &args.init_code_file {
+        parse_bytecode(&read(path)?).map_err(|e| format!("{}: {e}", path.display()))?
+    } else if let Some(path) = &args.artifact {
+        artifact_bytecode(&read(path)?).map_err(|e| format!("{}: {e}", path.display()))?
+    } else {
+        return Ok(None);
+    };
+    if code.is_empty() {
+        return Err("the init code is empty".into());
+    }
+    Ok(Some(code))
+}
+
+fn parse_bytecode(hex: &str) -> Result<Vec<u8>, String> {
+    // solc leaves `__$<hash>$__` where a library address belongs; hashing
+    // around it would mine for code that is never deployed
+    if hex.contains("__") {
+        return Err(
+            "the bytecode has unlinked library placeholders; link it first (for example \
+             `forge build --libraries`)"
+                .into(),
+        );
+    }
+    parse_hex(hex).map_err(|e| format!("the bytecode is not hex: {e}"))
+}
+
+/// The creation bytecode of a build artifact: `bytecode.object` as Foundry
+/// writes it, or the `bytecode` string Hardhat writes.
+fn artifact_bytecode(json: &str) -> Result<Vec<u8>, String> {
+    let artifact: serde_json::Value =
+        serde_json::from_str(json).map_err(|e| format!("not a JSON artifact: {e}"))?;
+    let bytecode = &artifact["bytecode"];
+    let hex = bytecode["object"]
+        .as_str()
+        .or(bytecode.as_str())
+        .ok_or("no `bytecode.object` or `bytecode` string in the artifact")?;
+    let code = parse_bytecode(hex)?;
+    if code.is_empty() {
+        return Err(
+            "the artifact has no creation bytecode (an interface or abstract contract?)".into(),
+        );
+    }
+    Ok(code)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -440,7 +543,97 @@ mod tests {
             .contains("--factory is required"));
         assert!(config(&["-s", "create2", "-f", FACTORY, "--prefix", "00"])
             .unwrap_err()
-            .contains("--init-code-hash is required"));
+            .contains("the init code is required"));
+    }
+
+    #[test]
+    fn init_code_is_hashed_with_its_constructor_args() {
+        // expected hashes from `cast keccak`
+        const CODE: &str = "0x600160005360016000f3";
+        const ARGS: &str = "0x000000000000000000000000000000000000000000000000000000000000002a";
+        let bare = "0x67d9fa62dfd3ac175f5ffed16431df369766ff2b5a485550da805608bea04d31";
+        let with_args = "0x526127c2af3925fab379fcfece448fcc0c494fd546cf13cd5af1f05742e9f254";
+        let base = ["-s", "create2", "-f", FACTORY, "--prefix", "00"];
+        let hash = |extra: &[&str]| {
+            config(&[&base[..], extra].concat()).map(|config| config.plan.init_code_hash)
+        };
+
+        assert_eq!(
+            hash(&["--init-code", CODE]).unwrap(),
+            parse_fixed(bare).unwrap()
+        );
+        assert_eq!(
+            hash(&["--init-code", CODE, "--constructor-args", ARGS]).unwrap(),
+            parse_fixed(with_args).unwrap()
+        );
+
+        let dir = std::env::temp_dir().join(format!("saltmill-cli-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str, contents: String| {
+            let path = dir.join(name);
+            std::fs::write(&path, contents).unwrap();
+            path.to_str().unwrap().to_string()
+        };
+        let hex_file = file("code.hex", format!("{CODE}\n"));
+        let foundry = file(
+            "foundry.json",
+            format!(r#"{{"abi":[],"bytecode":{{"object":"{CODE}"}}}}"#),
+        );
+        let hardhat = file(
+            "hardhat.json",
+            format!(r#"{{"abi":[],"bytecode":"{CODE}"}}"#),
+        );
+        let unlinked = file(
+            "unlinked.json",
+            r#"{"bytecode":{"object":"0x6001__$0123456789abcdef0123456789abcdef01$__6000"}}"#
+                .into(),
+        );
+        let interface = file("interface.json", r#"{"bytecode":{"object":"0x"}}"#.into());
+
+        assert_eq!(
+            hash(&["--init-code-file", &hex_file]).unwrap(),
+            parse_fixed(bare).unwrap()
+        );
+        for artifact in [&foundry, &hardhat] {
+            assert_eq!(
+                hash(&["--artifact", artifact, "--constructor-args", ARGS]).unwrap(),
+                parse_fixed(with_args).unwrap()
+            );
+        }
+        assert!(hash(&["--artifact", &unlinked])
+            .unwrap_err()
+            .contains("unlinked"));
+        assert!(hash(&["--artifact", &interface])
+            .unwrap_err()
+            .contains("no creation bytecode"));
+        assert!(hash(&["--artifact", &hex_file])
+            .unwrap_err()
+            .contains("not a JSON artifact"));
+        assert!(hash(&["--init-code-file", "/nonexistent/code"])
+            .unwrap_err()
+            .contains("could not read"));
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        // one source of the init code, and arguments only with the code
+        assert!(hash(&["--init-code", CODE, "-i", HASH]).is_err());
+        assert!(hash(&["--init-code", CODE, "--artifact", &foundry]).is_err());
+        assert!(hash(&["-i", HASH, "--constructor-args", ARGS]).is_err());
+        assert!(hash(&["--constructor-args", ARGS])
+            .unwrap_err()
+            .contains("needs the init code"));
+        assert!(hash(&["--init-code", "0x"]).unwrap_err().contains("empty"));
+        assert!(config(&[
+            "-s",
+            "create3",
+            "-c",
+            CALLER,
+            "--init-code",
+            CODE,
+            "--prefix",
+            "00"
+        ])
+        .unwrap_err()
+        .contains("does not apply"));
     }
 
     #[test]

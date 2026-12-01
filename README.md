@@ -36,6 +36,8 @@ saltmill --scheme create2 \
   --prefix c0ffee
 ```
 
+Instead of hashing the init code yourself, give it and let saltmill hash it: `--artifact out/Token.sol/Token.json` (a Foundry or Hardhat build artifact), `--init-code <HEX>` or `--init-code-file <FILE>`, each with `--constructor-args <HEX>` when the constructor takes arguments (`cast abi-encode "constructor(address,uint256)" …` produces them). Unlinked bytecode is refused.
+
 The salt is `--caller` (20 bytes, zero when omitted) followed by 12 mined bytes. Pass `--caller` for factories that only accept a salt starting with `msg.sender`. The example factory is the deterministic deployment proxy `forge script` uses for `new Contract{salt: salt}(...)`; it takes the salt as given.
 
 ### Other factories

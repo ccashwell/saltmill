@@ -130,6 +130,26 @@ fn check_derives_the_address_of_a_given_salt() {
         "0xD04116cDd17beBE565EB2422F2497E06cC1C9833"
     );
 
+    // the init code and its constructor arguments in place of their hash
+    // (address from `cast create2 --init-code`)
+    let hits = run(&[
+        "-s",
+        "create2",
+        "-f",
+        "0x4e59b44847b379578588920cA78FbF26c0B4956C",
+        "--init-code",
+        "0x600160005360016000f3",
+        "--constructor-args",
+        "0x000000000000000000000000000000000000000000000000000000000000002a",
+        "--check",
+        "0x0000000000000000000000000000000000000000000000000000000000000001",
+    ])
+    .unwrap();
+    assert_eq!(
+        checksum(&hits[0].address),
+        "0xA36e8E8E9Fc5a2eCa22f907C68FF339b855ba4B1"
+    );
+
     // a salt CreateX would guard differently is refused, not mis-derived
     let foreign = "0xffffffffffffffffffffffffffffffffffffffff000102030405060708090a0b";
     let refused = run(&["-s", "create3", "-c", CALLER, "--check", foreign]);

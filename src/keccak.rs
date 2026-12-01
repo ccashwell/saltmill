@@ -97,6 +97,31 @@ pub fn checksum(address: &[u8; 20]) -> String {
     out
 }
 
+/// Parse an optionally `0x`-prefixed hex string of any whole number of
+/// bytes, ignoring surrounding whitespace.
+pub fn parse_hex(s: &str) -> Result<Vec<u8>, String> {
+    let s = s.trim();
+    let digits = s
+        .strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .unwrap_or(s);
+    if !digits.is_ascii() {
+        return Err("not hex".into());
+    }
+    if !digits.len().is_multiple_of(2) {
+        return Err(format!(
+            "expected whole bytes, got {} hex characters",
+            digits.len()
+        ));
+    }
+    (0..digits.len() / 2)
+        .map(|i| {
+            let pair = &digits[2 * i..2 * i + 2];
+            u8::from_str_radix(pair, 16).map_err(|_| format!("{pair:?} is not hex"))
+        })
+        .collect()
+}
+
 /// Parse an optionally `0x`-prefixed hex string of exactly `N` bytes.
 pub fn parse_fixed<const N: usize>(s: &str) -> Result<[u8; N], String> {
     let digits = s
