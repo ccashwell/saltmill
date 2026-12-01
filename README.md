@@ -85,6 +85,8 @@ saltmill --scheme create2 --factory $FACTORY --init-code-hash $HASH --hook-flags
 | `--json` | print each hit as a JSON object on one line: the salt, the address and the inputs that derive it (also the form of `--output`, `--check` and `--bench` results) |
 | `--quiet` | print hits and errors only |
 
+Ctrl-C stops a run in order: the summary is printed and `--output` is complete. A run with `--count 0` is meant to end that way and exits successfully; one that was still short of its count exits with an error. A second Ctrl-C exits at once.
+
 ### Verifying a salt
 
 Check a salt independently before you depend on it. `--check` recomputes it here; these recompute it elsewhere:

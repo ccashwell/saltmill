@@ -14,6 +14,7 @@ exclude = [".github/", "ROADMAP.md"]
 [dependencies]
 clap = { version = "4.5", features = ["derive"] }
 console = "0.15"
+ctrlc = "3"
 getrandom = "0.2"
 keccak-asm = "0.1"
 ocl = { version = "0.19", optional = true }

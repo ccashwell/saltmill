@@ -79,6 +79,9 @@ pub fn measure(config: &Config, spec: BenchSpec) -> Result<Vec<Cell>, String> {
     for &scheme in &schemes {
         for &compute in &computes {
             let cell = measure_cell(config, scheme, compute, spec.seconds);
+            if crate::interrupted() {
+                return Err("interrupted".into());
+            }
             match &cell.rate {
                 Ok(rate) if !config.quiet => eprintln!(
                     "{:<20} {:<7} {:>7.1} M/s",

@@ -23,14 +23,37 @@ use plan::Plan;
 use session::{Hit, Session, StatusMode};
 use std::fs::OpenOptions;
 use std::io::IsTerminal;
-use std::sync::{mpsc, Arc};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Once};
 use std::time::{Duration, Instant};
+
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+/// Turn the first Ctrl-C into an orderly stop, so an interrupted run still
+/// takes its panel down and prints its summary. A second one exits at once.
+fn watch_for_interrupt() {
+    static INSTALL: Once = Once::new();
+    INSTALL.call_once(|| {
+        // without a handler Ctrl-C still ends the process, as it always did
+        let _ = ctrlc::set_handler(|| {
+            if INTERRUPTED.swap(true, Ordering::SeqCst) {
+                std::process::exit(130);
+            }
+        });
+    });
+}
+
+/// Whether the user has interrupted the process.
+pub(crate) fn interrupted() -> bool {
+    INTERRUPTED.load(Ordering::Relaxed)
+}
 
 /// Run a configuration to completion and return its hits.
 pub fn run(config: Config) -> Result<Vec<Hit>, String> {
     if let Some(salt) = config.check {
         return check(&config, salt).map(|hit| vec![hit]);
     }
+    watch_for_interrupt();
     if let Some(spec) = config.bench {
         return bench::run(&config, spec).map(|()| Vec::new());
     }
@@ -68,9 +91,16 @@ pub fn run(config: Config) -> Result<Vec<Hit>, String> {
     });
     let timed_out = mine(&config, &session, limit)?.is_some();
     let hits = session.finish()?;
-    if timed_out && (hits.len() as u64) < config.count {
+    // mining until interrupted is how a run without a count is meant to end
+    let short = config.count != 0 && (hits.len() as u64) < config.count;
+    if short && (timed_out || interrupted()) {
         return Err(format!(
-            "time limit reached with {} of {} hits",
+            "{} with {} of {} hits",
+            if timed_out {
+                "time limit reached"
+            } else {
+                "interrupted"
+            },
             hits.len(),
             config.count
         ));
@@ -196,6 +226,10 @@ pub(crate) fn mine(
         }
 
         if session.stopped() {
+            break;
+        }
+        if interrupted() {
+            session.stop();
             break;
         }
         if let Some(limit) = &limit {
