@@ -219,8 +219,9 @@ pub(crate) fn write_targets(words: &mut [u32], targets: &[Target]) -> Result<(),
         ));
     }
     words[0] = targets.len() as u32;
-    for (slot, target) in words[1..].chunks_exact_mut(11).zip(targets) {
-        slot.copy_from_slice(target);
+    let (slots, _) = words[1..].as_chunks_mut::<11>();
+    for (slot, target) in slots.iter_mut().zip(targets) {
+        *slot = *target;
     }
     Ok(())
 }
