@@ -82,6 +82,7 @@ saltmill --scheme create2 --factory $FACTORY --init-code-hash $HASH --hook-flags
 | `--check <SALT>` | print the address a salt deploys to, and fail if it misses the target |
 | `--seed <HEX>` | fix the salt bytes that separate one run's search space from another's |
 | `--bench [SECONDS]` | measure the hash rate instead of mining (see [Performance](#performance)) |
+| `--json` | print each hit as a JSON object on one line: the salt, the address and the inputs that derive it (also the form of `--output`, `--check` and `--bench` results) |
 | `--quiet` | print hits and errors only |
 
 ### Verifying a salt

@@ -236,3 +236,59 @@ fn case_sensitive_patterns_match_the_checksummed_address() {
         }
     }
 }
+
+#[test]
+fn json_hits_carry_what_derives_them() {
+    let path = std::env::temp_dir().join(format!("saltmill-json-{}.jsonl", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let hits = run(&[
+        "-s",
+        "create3",
+        "-c",
+        CALLER,
+        "--chain-id",
+        "8453",
+        "--suffix",
+        "abc",
+        "-n",
+        "2",
+        "--compute",
+        "cpu",
+        "-q",
+        "--json",
+        "--output",
+        path.to_str().unwrap(),
+    ])
+    .unwrap();
+    let written = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let objects: Vec<serde_json::Value> = written
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(objects.len(), 2);
+    for (object, hit) in objects.iter().zip(&hits) {
+        assert_eq!(object["address"], checksum(&hit.address));
+        assert_eq!(object["chain_id"], 8453);
+        // work is counted a chunk at a time, so an early hit can report zero
+        assert!(object["tried"].is_u64());
+        assert!(object["elapsed_seconds"].as_f64().unwrap() >= 0.0);
+
+        // the object alone is enough to check the salt
+        let salt = object["salt"].as_str().unwrap();
+        let caller = object["caller"].as_str().unwrap();
+        let chain = object["chain_id"].to_string();
+        let checked = run(&[
+            "-s",
+            object["scheme"].as_str().unwrap(),
+            "-c",
+            caller,
+            "--chain-id",
+            &chain,
+            "--check",
+            salt,
+        ])
+        .unwrap();
+        assert_eq!(checked[0].address, hit.address);
+    }
+}

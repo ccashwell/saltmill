@@ -105,7 +105,11 @@ pub fn measure(config: &Config, spec: BenchSpec) -> Result<Vec<Cell>, String> {
 /// Measure and print the table to stdout.
 pub fn run(config: &Config, spec: BenchSpec) -> Result<(), String> {
     let cells = measure(config, spec)?;
-    print!("{}", render(&cells, spec.seconds));
+    if config.json {
+        println!("{}", json(&cells, spec.seconds));
+    } else {
+        print!("{}", render(&cells, spec.seconds));
+    }
     Ok(())
 }
 
@@ -160,6 +164,27 @@ fn compute_name(compute: Compute) -> &'static str {
         Compute::Hybrid => "Hybrid",
         Compute::Auto => "Auto",
     }
+}
+
+/// The results as one JSON object: a rate in salts per second for each
+/// measured combination, or the reason it could not run.
+pub fn json(cells: &[Cell], seconds: u64) -> serde_json::Value {
+    let results: Vec<_> = cells
+        .iter()
+        .map(|cell| {
+            serde_json::json!({
+                "scheme": match cell.scheme {
+                    Scheme::Create2 => "create2",
+                    Scheme::Create3 => "create3",
+                },
+                "compute": compute_name(cell.compute).to_lowercase(),
+                "salts_per_second": cell.rate.as_ref().ok(),
+                "error": cell.rate.as_ref().err(),
+                "miners": cell.miners,
+            })
+        })
+        .collect();
+    serde_json::json!({ "seconds": seconds, "results": results })
 }
 
 /// The results as a Markdown table, one row per scheme and one column per
@@ -248,6 +273,26 @@ mod tests {
              Millions of salts per second, measured for 10 s each.\n\
              CPU: 14 threads\n\
              GPU: Metal\n"
+        );
+    }
+
+    #[test]
+    fn json_reports_a_rate_or_an_error_per_combination() {
+        let cells = [
+            cell(Scheme::Create3, Compute::Cpu, Ok(50e6), &["2 threads"]),
+            cell(Scheme::Create3, Compute::Gpu, Err("no device".into()), &[]),
+        ];
+        assert_eq!(
+            json(&cells, 5),
+            serde_json::json!({
+                "seconds": 5,
+                "results": [
+                    {"scheme": "create3", "compute": "cpu", "salts_per_second": 50e6,
+                     "error": null, "miners": ["2 threads"]},
+                    {"scheme": "create3", "compute": "gpu", "salts_per_second": null,
+                     "error": "no device", "miners": []},
+                ]
+            })
         );
     }
 

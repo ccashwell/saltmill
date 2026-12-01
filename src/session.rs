@@ -36,6 +36,32 @@ impl Hit {
     pub fn line(&self) -> String {
         format!("0x{} {}", hex(&self.salt), checksum(&self.address))
     }
+
+    /// The hit as a JSON object, with everything needed to derive the
+    /// address again: the salt and the plan's inputs.
+    pub fn json(&self, plan: &Plan) -> serde_json::Value {
+        let hash_name = match plan.scheme {
+            Scheme::Create2 => "init_code_hash",
+            Scheme::Create3 => "proxy_init_code_hash",
+        };
+        let (guard, chain_id) = match plan.guard {
+            Guard::None => ("none", None),
+            Guard::CreateX { chain_id } => ("createx", chain_id),
+        };
+        serde_json::json!({
+            "salt": format!("0x{}", hex(&self.salt)),
+            "address": checksum(&self.address),
+            "scheme": match plan.scheme {
+                Scheme::Create2 => "create2",
+                Scheme::Create3 => "create3",
+            },
+            "factory": checksum(&plan.factory),
+            "caller": checksum(&plan.caller),
+            "guard": guard,
+            "chain_id": chain_id,
+            hash_name: format!("0x{}", hex(&plan.init_code_hash)),
+        })
+    }
 }
 
 struct State {
@@ -60,6 +86,8 @@ pub struct Session {
     stop: AtomicBool,
     start: Instant,
     mode: StatusMode,
+    /// print hits as JSON objects instead of `<salt> <address>` lines
+    json: bool,
     difficulty_bits: f64,
     state: Mutex<State>,
 }
@@ -86,6 +114,7 @@ impl Session {
             stop: AtomicBool::new(false),
             start: now,
             mode,
+            json: false,
             state: Mutex::new(State {
                 hits: Vec::new(),
                 output,
@@ -97,6 +126,13 @@ impl Session {
                 rate: 0.0,
             }),
         }
+    }
+
+    /// Print each hit as a JSON object on one line, with the salts tried and
+    /// the seconds elapsed when it was found.
+    pub fn json(mut self, json: bool) -> Self {
+        self.json = json;
+        self
     }
 
     /// Describe a miner (`gpu`, `cpu`) in the status header, replacing any
@@ -165,7 +201,14 @@ impl Session {
             return;
         }
         let hit = Hit { salt, address };
-        let line = hit.line();
+        let line = if self.json {
+            let mut object = hit.json(&self.plan);
+            object["tried"] = self.tried().into();
+            object["elapsed_seconds"] = self.start.elapsed().as_secs_f64().into();
+            object.to_string()
+        } else {
+            hit.line()
+        };
 
         // the hit goes to stdout above the panel, which is redrawn below it
         self.erase(&mut state);
@@ -502,6 +545,49 @@ mod tests {
                 "0a".repeat(32)
             )
         );
+    }
+
+    #[test]
+    fn hit_json_carries_the_derivation() {
+        // the CreateX CREATE3 vector reproduced on Base (chain 8453)
+        let plan = Plan::new(
+            Scheme::Create3,
+            Guard::CreateX {
+                chain_id: Some(8453),
+            },
+            crate::plan::CREATEX,
+            crate::keccak::parse_fixed(crate::plan::tests::CALLER).unwrap(),
+            crate::keccak::keccak256(&crate::plan::CREATE3_PROXY_INIT_CODE),
+        );
+        let salt = crate::keccak::parse_fixed(
+            "0x1234567890abcdef1234567890abcdef12345678010102030405060708090a0b",
+        )
+        .unwrap();
+        let hit = Hit {
+            salt,
+            address: plan.address(&salt),
+        };
+        let json = hit.json(&plan);
+        assert_eq!(
+            json["salt"],
+            "0x1234567890abcdef1234567890abcdef12345678010102030405060708090a0b"
+        );
+        assert_eq!(json["address"], checksum(&hit.address));
+        assert_eq!(json["scheme"], "create3");
+        assert_eq!(
+            json["factory"],
+            "0xba5Ed099633D3B313e4D5F7bdc1305d3c28ba5Ed"
+        );
+        assert_eq!(json["caller"], "0x1234567890AbcdEF1234567890aBcdef12345678");
+        assert_eq!(
+            (&json["guard"], &json["chain_id"]),
+            (&"createx".into(), &8453.into())
+        );
+        assert!(json["proxy_init_code_hash"]
+            .as_str()
+            .unwrap()
+            .starts_with("0x21c35dbe"));
+        assert!(json.get("init_code_hash").is_none());
     }
 
     #[test]

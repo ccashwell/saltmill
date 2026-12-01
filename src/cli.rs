@@ -159,6 +159,11 @@ pub struct Args {
     )]
     pub bench: Option<u64>,
 
+    /// Print each hit as a JSON object on one line, with the inputs it was
+    /// derived from (also the form of --output, --check and --bench results)
+    #[arg(long, help_heading = "Run")]
+    pub json: bool,
+
     /// Print hits and errors only
     #[arg(short, long, help_heading = "Run")]
     pub quiet: bool,
@@ -277,6 +282,7 @@ pub struct Config {
     pub check: Option<[u8; 32]>,
     pub bench: Option<BenchSpec>,
     pub seed: Option<u32>,
+    pub json: bool,
     pub quiet: bool,
     pub compute: Compute,
     pub threads: Option<usize>,
@@ -313,6 +319,7 @@ impl Config {
                     scheme: args.scheme,
                 }),
                 seed: None,
+                json: args.json,
                 quiet: args.quiet,
                 compute: args.compute,
                 threads: args.threads,
@@ -464,6 +471,7 @@ impl Config {
             check: args.check,
             bench: None,
             seed: args.seed,
+            json: args.json,
             quiet: args.quiet,
             compute: args.compute,
             threads: args.threads,

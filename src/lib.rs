@@ -52,13 +52,16 @@ pub fn run(config: Config) -> Result<Vec<Hit>, String> {
     } else {
         StatusMode::Lines
     };
-    let session = Arc::new(Session::new(
-        config.plan.clone(),
-        config.criteria,
-        config.count,
-        output,
-        mode,
-    ));
+    let session = Arc::new(
+        Session::new(
+            config.plan.clone(),
+            config.criteria,
+            config.count,
+            output,
+            mode,
+        )
+        .json(config.json),
+    );
     let limit = config.time_limit.map(|secs| Limit {
         window: Duration::from_secs(secs),
         after_startup: false,
@@ -240,7 +243,11 @@ fn check(config: &Config, salt: [u8; 32]) -> Result<Hit, String> {
         salt,
         address: plan.address(&salt),
     };
-    println!("{}", hit.line());
+    if config.json {
+        println!("{}", hit.json(plan));
+    } else {
+        println!("{}", hit.line());
+    }
     if !config.criteria.matches(&hit.address) {
         return Err(format!(
             "the address does not meet the target {}",
