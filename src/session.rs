@@ -2,15 +2,15 @@
 //! the verified hits, and the status display.
 
 use crate::keccak::{checksum, hex};
-use crate::pattern::Targets;
+use crate::pattern::{Best, Targets};
 use crate::plan::{Guard, Plan, Scheme};
 use console::{style, Term};
 use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::Write as _;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 /// How progress is reported on stderr.
@@ -80,7 +80,11 @@ struct State {
 
 pub struct Session {
     pub plan: Plan,
-    pub targets: Targets,
+    /// what counts as a hit now; replaced, with `generation` advanced,
+    /// each time a `--best` run finds something to beat
+    targets: RwLock<Targets>,
+    generation: AtomicU32,
+    best: Option<Best>,
     /// hits to collect before stopping; 0 means run until interrupted
     want: u64,
     tried: AtomicU64,
@@ -89,7 +93,6 @@ pub struct Session {
     mode: StatusMode,
     /// print hits as JSON objects instead of `<salt> <address>` lines
     json: bool,
-    difficulty_bits: f64,
     state: Mutex<State>,
 }
 
@@ -106,11 +109,11 @@ impl Session {
         mode: StatusMode,
     ) -> Self {
         let now = Instant::now();
-        let targets = targets.into();
         Self {
-            difficulty_bits: targets.difficulty_bits(),
             plan,
-            targets,
+            targets: RwLock::new(targets.into()),
+            generation: AtomicU32::new(0),
+            best: None,
             want,
             tried: AtomicU64::new(0),
             stop: AtomicBool::new(false),
@@ -135,6 +138,32 @@ impl Session {
     pub fn json(mut self, json: bool) -> Self {
         self.json = json;
         self
+    }
+
+    /// Keep mining after each hit for one that is better by this measure.
+    pub fn best(mut self, best: Option<Best>) -> Self {
+        self.best = best;
+        self
+    }
+
+    /// The current targets and their generation. A miner holds on to both:
+    /// it reloads when `generation` moves on, and passes the generation it
+    /// mined under to `submit`.
+    pub fn targets(&self) -> (u32, Targets) {
+        let targets = self.targets.read().unwrap();
+        (self.generation.load(Ordering::Acquire), targets.clone())
+    }
+
+    /// The generation of the current targets; cheap enough to poll.
+    pub fn generation(&self) -> u32 {
+        self.generation.load(Ordering::Relaxed)
+    }
+
+    /// Replace the targets and start a new generation.
+    pub(crate) fn retarget(&self, targets: Targets) {
+        let mut current = self.targets.write().unwrap();
+        *current = targets;
+        self.generation.fetch_add(1, Ordering::Release);
     }
 
     /// Describe a miner (`gpu`, `cpu`) in the status header, replacing any
@@ -180,24 +209,34 @@ impl Session {
     /// reference derivation first: a salt that does not actually match means
     /// the backend that produced it is broken, and that ends the run rather
     /// than letting it keep mining with a kernel that cannot be trusted.
-    pub fn submit(&self, salt: [u8; 32], source: &str) {
+    ///
+    /// `generation` is that of the targets the miner was working to. Once a
+    /// `--best` run has raised the bar, salts found under the old one still
+    /// arrive; they are passed over, not taken for a backend's mistake.
+    pub fn submit(&self, salt: [u8; 32], source: &str, generation: u32) {
         let address = self.plan.address(&salt);
-        if !self.targets.matches_bits(&address) {
-            self.fail(format!(
+        // held from here on, so two hits cannot both pass the same bar
+        let mut state = self.state.lock().unwrap();
+        let (current, targets) = self.targets();
+        if !targets.matches_bits(&address) {
+            if generation != current {
+                return;
+            }
+            state.error.get_or_insert(format!(
                 "the {source} miner reported salt 0x{} but it derives {}, which does not match \
                  the target; this is a bug in that backend",
                 hex(&salt),
                 checksum(&address)
             ));
+            self.stop.store(true, Ordering::Relaxed);
             return;
         }
         // right bits, wrong capitals: the GPU kernel cannot see the checksum,
         // so it reports these and they are passed over here
-        if !self.targets.matches(&address) {
+        if !targets.matches(&address) {
             return;
         }
 
-        let mut state = self.state.lock().unwrap();
         let full = self.want != 0 && state.hits.len() as u64 >= self.want;
         if full || state.hits.iter().any(|hit| hit.salt == salt) {
             return;
@@ -226,7 +265,14 @@ impl Session {
         };
 
         state.hits.push(hit);
-        let done = self.want != 0 && state.hits.len() as u64 >= self.want;
+        let mut done = self.want != 0 && state.hits.len() as u64 >= self.want;
+        if let Some(best) = self.best {
+            match targets.tightened(best, &address) {
+                Some(better) => self.retarget(better),
+                // nothing can beat this hit
+                None => done = true,
+            }
+        }
         if let Err(e) = printed.and(saved) {
             state
                 .error
@@ -357,7 +403,9 @@ impl Session {
         for (name, description) in &state.miners {
             lines.push(format!("{} {}", label(name), description));
         }
-        let alternatives = self.targets.as_slice();
+        let (_, targets) = self.targets();
+        let difficulty_bits = targets.difficulty_bits();
+        let alternatives = targets.as_slice();
         for (i, criteria) in alternatives.iter().enumerate() {
             let mut line = format!(
                 "{} {}",
@@ -365,11 +413,7 @@ impl Session {
                 style(criteria).green()
             );
             if i + 1 == alternatives.len() {
-                let _ = write!(
-                    line,
-                    "   {}",
-                    dim(format!("1 in 2^{:.1}", self.difficulty_bits))
-                );
+                let _ = write!(line, "   {}", dim(format!("1 in 2^{difficulty_bits:.1}")));
             }
             lines.push(line);
         }
@@ -395,7 +439,7 @@ impl Session {
         ));
 
         // expected time per hit, and the chance a hit was due by now
-        let expected = 2f64.powf(self.difficulty_bits);
+        let expected = 2f64.powf(difficulty_bits);
         let (eta, due) = if state.rate > 0.0 {
             let chance = 1.0 - (-(tried as f64) / expected).exp();
             (
@@ -500,7 +544,9 @@ mod tests {
     fn salts(session: &Session, matching: bool) -> impl Iterator<Item = [u8; 32]> + '_ {
         (0u64..)
             .map(|counter| session.plan.salt(&[0; 3], counter))
-            .filter(move |salt| session.targets.matches(&session.plan.address(salt)) == matching)
+            .filter(move |salt| {
+                session.targets().1.matches(&session.plan.address(salt)) == matching
+            })
     }
 
     #[test]
@@ -508,12 +554,12 @@ mod tests {
         let session = session(2);
         let hits: Vec<_> = salts(&session, true).take(3).collect();
 
-        session.submit(hits[0], "test");
-        session.submit(hits[0], "test"); // duplicates are ignored
+        session.submit(hits[0], "test", 0);
+        session.submit(hits[0], "test", 0); // duplicates are ignored
         assert!(!session.stopped());
-        session.submit(hits[1], "test");
+        session.submit(hits[1], "test", 0);
         assert!(session.stopped());
-        session.submit(hits[2], "test"); // past the count: dropped
+        session.submit(hits[2], "test", 0); // past the count: dropped
 
         let found = session.finish().unwrap();
         assert_eq!(found.len(), 2);
@@ -525,7 +571,7 @@ mod tests {
     fn submit_fails_the_run_on_a_salt_that_does_not_match() {
         let session = session(1);
         let miss = salts(&session, false).next().unwrap();
-        session.submit(miss, "gpu");
+        session.submit(miss, "gpu", 0);
         assert!(session.stopped());
         let error = session.finish().unwrap_err();
         assert!(error.contains("gpu miner"), "{error}");
@@ -533,27 +579,76 @@ mod tests {
 
     #[test]
     fn submit_passes_over_a_salt_with_the_wrong_checksum_case() {
-        let mut session = session(1);
+        let session = session(1);
         let suffix = Criteria {
             pattern: Pattern::from_suffix(&[0xa]),
             ..Default::default()
         };
-        session.targets = suffix.into();
+        session.retarget(suffix.into());
         let candidates: Vec<_> = salts(&session, true).take(40).collect();
         let lower = |salt: &[u8; 32]| checksum(&session.plan.address(salt)).ends_with('a');
         let wrong = *candidates.iter().find(|salt| !lower(salt)).unwrap();
         let right = *candidates.iter().find(|salt| lower(salt)).unwrap();
 
-        session.targets = Criteria {
-            case: crate::pattern::Case::from_suffix("a"),
-            ..suffix
-        }
-        .into();
-        session.submit(wrong, "gpu");
+        session.retarget(
+            Criteria {
+                case: crate::pattern::Case::from_suffix("a"),
+                ..suffix
+            }
+            .into(),
+        );
+        session.submit(wrong, "gpu", 2);
         assert!(!session.stopped());
-        session.submit(right, "gpu");
+        session.submit(right, "gpu", 2);
         assert!(session.stopped());
         assert_eq!(session.finish().unwrap()[0].salt, right);
+    }
+
+    #[test]
+    fn best_raises_the_bar_and_passes_over_what_no_longer_clears_it() {
+        let leading = Criteria {
+            pattern: Pattern::from_leading_zero_bytes(1),
+            ..Default::default()
+        };
+        let plan = all_plans().remove(0);
+        let session =
+            Session::new(plan, leading, 0, None, StatusMode::Quiet).best(Some(Best::LeadingZeros));
+        let zeros =
+            |salt: &[u8; 32]| crate::pattern::leading_zero_bytes(&session.plan.address(salt));
+        let mut ones = (0u64..)
+            .map(|counter| session.plan.salt(&[0; 4], counter))
+            .filter(|salt| zeros(salt) == 1);
+        let (first, second) = (ones.next().unwrap(), ones.next().unwrap());
+        let two = (0u64..)
+            .map(|counter| session.plan.salt(&[0; 4], counter))
+            .find(|salt| zeros(salt) >= 2)
+            .unwrap();
+
+        session.submit(first, "cpu", 0);
+        let (generation, targets) = session.targets();
+        assert_eq!(generation, 1);
+        assert_eq!(targets.as_slice()[0].pattern.bits(), 16);
+        // found before the bar went up: no hit, and no backend to blame
+        session.submit(second, "gpu", 0);
+        assert!(!session.stopped());
+        session.submit(two, "gpu", 0);
+        assert!(!session.stopped());
+        // reported as meeting the current bar when it does not: a real fault
+        let hits = {
+            let salts: Vec<_> = session
+                .state
+                .lock()
+                .unwrap()
+                .hits
+                .iter()
+                .map(|h| h.salt)
+                .collect();
+            salts
+        };
+        assert_eq!(hits, [first, two]);
+        session.submit(second, "gpu", session.generation());
+        assert!(session.stopped());
+        assert!(session.finish().unwrap_err().contains("gpu miner"));
     }
 
     #[test]

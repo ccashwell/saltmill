@@ -58,7 +58,7 @@ The CreateX guard is applied whenever the factory is CreateX, because CreateX al
 
 ### Targets
 
-All targets given must hold at once. `--prefix` and `--suffix` can be repeated to accept any one of several: `--prefix c0ffee --prefix decaf0` takes whichever turns up first, and with several of both, every prefix and suffix pairing is accepted (8 alternatives at most). Each added alternative of the same length makes a hit proportionally more likely at no cost in speed.
+All targets given must hold at once. `--prefix` and `--suffix` can be repeated to accept any one of several: `--prefix c0ffee --prefix decaf0` takes whichever turns up first, and with several of both, every prefix and suffix pairing is accepted (8 alternatives at most). Each added alternative of the same length makes a hit proportionally more likely.
 
 | Flag | Address must |
 |---|---|
@@ -68,8 +68,11 @@ All targets given must hold at once. `--prefix` and `--suffix` can be repeated t
 | `--hook-flags <FLAGS>` | have `address & 0x3fff == FLAGS`, the 14 Uniswap v4 hook permission bits |
 | `--leading-zero-bytes <N>` | start with at least N zero bytes |
 | `--total-zero-bytes <N>` | contain at least N zero bytes anywhere |
+| `--best leading-zeros\|total-zeros` | beat the previous hit: the run keeps going and prints only improvements |
 
 `--prefix C0FFEE --case-sensitive` finds `0xC0FFEE…` and passes over `0xc0FFee…`. Each letter doubles the work, because a checksum capitalizes a letter half the time. With very short patterns (under three characters) on the GPU some matches are lost: the GPU reports at most 64 candidates per batch before their case is checked.
+
+`--best` is for gas-efficient addresses, where you want as many zero bytes as the time you have allows instead of a fixed number. It starts from one zero byte (or from `--leading-zero-bytes` / `--total-zero-bytes` when given), raises the bar past each hit, and runs until Ctrl-C or `--time-limit`; the last line printed is the best found. The other target flags still apply to every hit.
 
 A v4 hook with `beforeSwap` and `afterSwap` and a vanity prefix:
 

@@ -93,7 +93,8 @@ pub fn run(config: Config) -> Result<Vec<Hit>, String> {
             output,
             mode,
         )
-        .json(config.json),
+        .json(config.json)
+        .best(config.best),
     );
     let limit = config.time_limit.map(|secs| Limit {
         window: Duration::from_secs(secs),
@@ -101,6 +102,9 @@ pub fn run(config: Config) -> Result<Vec<Hit>, String> {
     });
     let timed_out = mine(&config, &session, limit)?.is_some();
     let hits = session.finish()?;
+    if config.best.is_some() && hits.is_empty() {
+        return Err("the run ended before anything was found".into());
+    }
     // mining until interrupted is how a run without a count is meant to end
     let short = config.count != 0 && (hits.len() as u64) < config.count;
     if short && (timed_out || interrupted()) {

@@ -115,7 +115,16 @@ fn worker(session: &Session, tag: &[u8], index: u64, kernel: Kernel) {
     let plan = &session.plan;
     // a copy on the stack: the test runs once per candidate, and with one
     // target (the usual case) it should not go through the list
-    let targets = Fast::new(&session.targets);
+    let (mut generation, targets) = session.targets();
+    let mut targets = Fast::new(&targets);
+    // a --best run replaces the targets as it goes
+    let reload = |generation: &mut u32, targets: &mut Fast| {
+        if session.generation() != *generation {
+            let (current, replaced) = session.targets();
+            *generation = current;
+            *targets = Fast::new(&replaced);
+        }
+    };
     // each thread owns the counters whose top byte is its index
     let mut counter = index << 56;
 
@@ -123,16 +132,17 @@ fn worker(session: &Session, tag: &[u8], index: u64, kernel: Kernel) {
     if kernel == Kernel::Sha3Neon {
         let job = plan.lane_job(tag);
         while !session.stopped() {
+            reload(&mut generation, &mut targets);
             for _ in 0..CHUNK / 2 {
                 // SAFETY: Kernel::Sha3Neon is only resolved after runtime
                 // detection of the sha3 feature
                 let (first, second) =
                     unsafe { crate::keccak_x2::address_pair(&job, counter, counter + 1) };
                 if targets.matches(&first) {
-                    session.submit(plan.salt(tag, counter), "cpu");
+                    session.submit(plan.salt(tag, counter), "cpu", generation);
                 }
                 if targets.matches(&second) {
-                    session.submit(plan.salt(tag, counter + 1), "cpu");
+                    session.submit(plan.salt(tag, counter + 1), "cpu", generation);
                 }
                 counter = counter.wrapping_add(2);
             }
@@ -143,10 +153,11 @@ fn worker(session: &Session, tag: &[u8], index: u64, kernel: Kernel) {
 
     debug_assert_eq!(kernel, Kernel::Scalar);
     while !session.stopped() {
+        reload(&mut generation, &mut targets);
         for _ in 0..CHUNK {
             let salt = plan.salt(tag, counter);
             if targets.matches(&plan.address(&salt)) {
-                session.submit(salt, "cpu");
+                session.submit(salt, "cpu", generation);
             }
             counter = counter.wrapping_add(1);
         }

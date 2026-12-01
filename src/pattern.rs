@@ -347,6 +347,51 @@ impl Targets {
     }
 }
 
+/// What `--best` improves on: each hit raises the bar the next must clear.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum Best {
+    /// More zero bytes at the start of the address
+    LeadingZeros,
+    /// More zero bytes anywhere in the address
+    TotalZeros,
+}
+
+impl Targets {
+    /// The targets that only an address better than `address` meets, or
+    /// `None` when no address can be better.
+    pub fn tightened(&self, best: Best, address: &[u8; 20]) -> Option<Self> {
+        let alternatives: Vec<Criteria> = self
+            .0
+            .iter()
+            .filter_map(|criteria| {
+                let mut criteria = *criteria;
+                match best {
+                    Best::LeadingZeros => {
+                        let more = leading_zero_bytes(address) + 1;
+                        if more > 20 {
+                            return None;
+                        }
+                        // an alternative whose own pattern puts something
+                        // else there can do no better
+                        let zeros = Pattern::from_leading_zero_bytes(more);
+                        criteria.pattern = criteria.pattern.merge(zeros).ok()?;
+                    }
+                    Best::TotalZeros => {
+                        let more = (zero_bytes(address) + 1) as u8;
+                        if more > 20 {
+                            return None;
+                        }
+                        let had = criteria.total_zero_bytes.unwrap_or(0);
+                        criteria.total_zero_bytes = Some(more.max(had));
+                    }
+                }
+                criteria.difficulty_bits().is_finite().then_some(criteria)
+            })
+            .collect();
+        (!alternatives.is_empty()).then_some(Self(alternatives))
+    }
+}
+
 impl From<Criteria> for Targets {
     fn from(criteria: Criteria) -> Self {
         Self(vec![criteria])
@@ -612,6 +657,59 @@ mod tests {
         assert!(Targets::new(vec![prefix(&[1]); MAX_TARGETS + 1])
             .unwrap_err()
             .contains("at most 8"));
+    }
+
+    #[test]
+    fn tightening_asks_for_one_more_zero_byte_than_the_hit() {
+        let leading = |count| Criteria {
+            pattern: Pattern::from_leading_zero_bytes(count),
+            ..Default::default()
+        };
+        let mut address = [0x11u8; 20];
+        address[..3].fill(0);
+        address[10] = 0;
+
+        let next = Targets::from(leading(1))
+            .tightened(Best::LeadingZeros, &address)
+            .unwrap();
+        assert_eq!(next, Targets::from(leading(4)));
+        assert!(!next.matches(&address));
+
+        let next = Targets::from(leading(1))
+            .tightened(Best::TotalZeros, &address)
+            .unwrap();
+        assert_eq!(next.as_slice()[0].total_zero_bytes, Some(5));
+        assert_eq!(next.as_slice()[0].pattern, leading(1).pattern);
+
+        // nothing beats the zero address
+        assert!(Targets::from(leading(1))
+            .tightened(Best::LeadingZeros, &[0; 20])
+            .is_none());
+        assert!(Targets::from(leading(1))
+            .tightened(Best::TotalZeros, &[0; 20])
+            .is_none());
+
+        // an alternative that cannot do better is dropped; the last one
+        // going ends the search
+        let suffix = |nibbles: &[u8]| Criteria {
+            pattern: Pattern::from_suffix(nibbles),
+            ..Default::default()
+        };
+        let mut nineteen = [0u8; 20];
+        nineteen[19] = 0x0f;
+        let both = Targets::new(vec![suffix(&[0xf]), suffix(&[0, 0])]).unwrap();
+        let next = both.tightened(Best::LeadingZeros, &nineteen).unwrap();
+        assert_eq!(next.as_slice().len(), 1);
+        assert!(Targets::from(suffix(&[0xf]))
+            .tightened(Best::LeadingZeros, &nineteen)
+            .is_none());
+        let fixed = Criteria {
+            pattern: Pattern::exact(&[0x11; 20]),
+            ..Default::default()
+        };
+        assert!(Targets::from(fixed)
+            .tightened(Best::TotalZeros, &[0x11; 20])
+            .is_none());
     }
 
     #[test]

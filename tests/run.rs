@@ -328,3 +328,37 @@ fn alternative_prefixes_are_all_mined() {
     // 24 hits all on one of three equally likely prefixes: 3^-23
     assert!(seen.len() > 1);
 }
+
+/// Each hit of a --best run beats the one before, on the CPU alone and with
+/// the GPU's target replaced as the run goes.
+#[test]
+fn best_runs_print_only_improvements() {
+    for (compute, measure) in [("cpu", "total-zeros"), ("auto", "leading-zeros")] {
+        let hits = run(&[
+            "-s",
+            "create3",
+            "-c",
+            CALLER,
+            "--best",
+            measure,
+            "--time-limit",
+            "2",
+            "--compute",
+            compute,
+            "--gpu-batch-bits",
+            "18",
+            "-q",
+        ])
+        .unwrap();
+        let score = |hit: &Hit| match measure {
+            "total-zeros" => hit.address.iter().filter(|&&byte| byte == 0).count(),
+            _ => hit.address.iter().take_while(|&&byte| byte == 0).count(),
+        };
+        let scores: Vec<_> = hits.iter().map(score).collect();
+        assert!(scores[0] >= 1 && scores.len() >= 2, "{scores:?}");
+        assert!(
+            scores.windows(2).all(|pair| pair[0] < pair[1]),
+            "{scores:?}"
+        );
+    }
+}

@@ -3,7 +3,7 @@
 use crate::cpu::{CpuKernel, MAX_THREADS};
 use crate::gpu::Backend;
 use crate::keccak::{keccak256, parse_fixed, parse_hex};
-use crate::pattern::{parse_nibbles, Case, Criteria, Pattern, Targets, HOOK_FLAG_MASK};
+use crate::pattern::{parse_nibbles, Best, Case, Criteria, Pattern, Targets, HOOK_FLAG_MASK};
 use crate::plan::{Guard, Plan, Scheme, CREATE3_PROXY_INIT_CODE, CREATEX, FACTORIES};
 use clap::Parser;
 use std::path::PathBuf;
@@ -116,6 +116,12 @@ pub struct Args {
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u8).range(0..=20), help_heading = "Target")]
     pub total_zero_bytes: Option<u8>,
 
+    /// Keep mining after each hit for a better one, printing each: more
+    /// leading zero bytes, or more zero bytes in all. Runs until interrupted
+    /// or --time-limit; the other target flags still apply
+    #[arg(long, value_enum, value_name = "MEASURE", conflicts_with_all = ["count", "check"], help_heading = "Target")]
+    pub best: Option<Best>,
+
     /// Stop after this many hits (0 = mine until interrupted)
     #[arg(
         short = 'n',
@@ -156,7 +162,7 @@ pub struct Args {
         conflicts_with_all = [
             "factory", "caller", "init_code_hash", "init_code", "init_code_file",
             "artifact", "constructor_args", "guard", "chain_id",
-            "proxy_init_code_hash", "prefix", "suffix", "case_sensitive", "hook_flags",
+            "proxy_init_code_hash", "prefix", "suffix", "case_sensitive", "hook_flags", "best",
             "leading_zero_bytes", "total_zero_bytes", "count", "time_limit",
             "output", "check", "seed",
         ],
@@ -297,6 +303,8 @@ pub struct BenchSpec {
 pub struct Config {
     pub plan: Plan,
     pub targets: Targets,
+    /// keep mining for better hits by this measure
+    pub best: Option<Best>,
     pub count: u64,
     pub time_limit: Option<u64>,
     pub output: Option<PathBuf>,
@@ -331,6 +339,7 @@ impl Config {
             return Ok(Self {
                 plan: crate::bench::plan(scheme),
                 targets: crate::bench::criteria().into(),
+                best: None,
                 count: 1,
                 time_limit: None,
                 output: None,
@@ -452,9 +461,17 @@ impl Config {
         if let Some(flags) = args.hook_flags {
             shared = shared.merge(Pattern::from_hook_flags(flags))?;
         }
-        if let Some(count) = args.leading_zero_bytes {
-            shared = shared.merge(Pattern::from_leading_zero_bytes(count as usize))?;
-        }
+        // a --best run starts from one zero byte unless told to start higher
+        let floor = |best| (args.best == Some(best)) as u8;
+        let leading = args
+            .leading_zero_bytes
+            .unwrap_or(0)
+            .max(floor(Best::LeadingZeros));
+        shared = shared.merge(Pattern::from_leading_zero_bytes(leading as usize))?;
+        let total_zero_bytes = args
+            .total_zero_bytes
+            .unwrap_or(0)
+            .max(floor(Best::TotalZeros));
         // one alternative per pairing of a prefix with a suffix
         let mut alternatives = Vec::new();
         for prefix in each(&args.prefix) {
@@ -473,7 +490,7 @@ impl Config {
                 }
                 alternatives.push(Criteria {
                     pattern,
-                    total_zero_bytes: args.total_zero_bytes.filter(|&n| n > 0),
+                    total_zero_bytes: Some(total_zero_bytes).filter(|&n| n > 0),
                     case: if args.case_sensitive {
                         case
                     } else {
@@ -510,7 +527,9 @@ impl Config {
         Ok(Self {
             plan: Plan::new(scheme, guard, factory, caller, init_code_hash),
             targets,
-            count: args.count,
+            best: args.best,
+            // a --best run has no count to reach
+            count: if args.best.is_some() { 0 } else { args.count },
             time_limit: args.time_limit,
             output: args.output,
             check: args.check,
@@ -848,6 +867,30 @@ mod tests {
         assert!(with(&["--prefix", "C0ffee"]).unwrap().targets.as_slice()[0]
             .case
             .is_empty());
+
+        // --best supplies its own starting target and has no count
+        let best = with(&["--best", "leading-zeros"]).unwrap();
+        assert_eq!(best.best, Some(Best::LeadingZeros));
+        assert_eq!(best.count, 0);
+        assert_eq!(best.targets.as_slice()[0].pattern.bits(), 8);
+        let best = with(&[
+            "--best",
+            "total-zeros",
+            "--total-zero-bytes",
+            "4",
+            "--suffix",
+            "ab",
+        ])
+        .unwrap();
+        assert_eq!(best.targets.as_slice()[0].total_zero_bytes, Some(4));
+        assert_eq!(
+            with(&["--best", "total-zeros"]).unwrap().targets.as_slice()[0].total_zero_bytes,
+            Some(1)
+        );
+        assert!(with(&["--best", "leading-zeros", "--count", "3"]).is_err());
+        assert!(with(&["--best", "leading-zeros", "--prefix", "ff"])
+            .unwrap_err()
+            .contains("conflicting"));
 
         // repeated flags are alternatives: every prefix with every suffix
         let any = with(&[

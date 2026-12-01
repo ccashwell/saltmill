@@ -9,7 +9,7 @@
 //! `gid | nonce << 32`, where `gid` is the thread's position in the batch.
 
 use crate::keccak::{bit_interleave, block_lanes, RC};
-use crate::pattern::{Criteria, Pattern, MAX_TARGETS};
+use crate::pattern::{Criteria, Pattern, Targets, MAX_TARGETS};
 use crate::plan::{LaneJob, Plan};
 use crate::session::Session;
 use std::fmt::Write as _;
@@ -124,10 +124,10 @@ pub fn auto_backend_compiled() -> bool {
 /// device description, or the reason the GPU cannot be used, is sent once
 /// before the first dispatch.
 pub fn run(session: &Session, config: &GpuConfig, ready: Sender<Result<String, String>>) {
-    let mut program = match prepare(session, config) {
-        Ok((description, program)) => {
+    let (mut program, mut generation) = match prepare(session, config) {
+        Ok((description, program, generation)) => {
             let _ = ready.send(Ok(description));
-            program
+            (program, generation)
         }
         Err(e) => {
             let _ = ready.send(Err(e));
@@ -138,6 +138,15 @@ pub fn run(session: &Session, config: &GpuConfig, ready: Sender<Result<String, S
     let size = 1u32 << config.batch_bits;
     let mut nonce = 0u32;
     while !session.stopped() {
+        // a --best run replaces the targets as it goes
+        if session.generation() != generation {
+            let (current, targets) = session.targets();
+            if let Err(e) = program.set_targets(&target_table(&targets)) {
+                session.fail(format!("GPU target update failed: {e}"));
+                return;
+            }
+            generation = current;
+        }
         let found = match program.dispatch(nonce, size) {
             Ok(found) => found,
             Err(e) => {
@@ -148,26 +157,29 @@ pub fn run(session: &Session, config: &GpuConfig, ready: Sender<Result<String, S
         session.add_tried(size as u64);
         for gid in found.gids {
             let counter = gid as u64 | (nonce as u64) << 32;
-            session.submit(session.plan.salt(&config.tag, counter), "gpu");
+            session.submit(session.plan.salt(&config.tag, counter), "gpu", generation);
         }
         nonce = nonce.wrapping_add(1);
     }
 }
 
-fn prepare(session: &Session, config: &GpuConfig) -> Result<(String, Box<dyn Program>), String> {
+type Prepared = (String, Box<dyn Program>, u32);
+
+/// Open the device and build a kernel that has passed its self-test and is
+/// aimed at the session's targets, of the returned generation.
+fn prepare(session: &Session, config: &GpuConfig) -> Result<Prepared, String> {
     let device = open(config.backend, config.device)?;
     let job = session.plan.lane_job(&config.tag);
     let mut program = device.compile(&kernel_source(&job, device.flavor()))?;
     self_test(program.as_mut(), &session.plan, &config.tag)
         .map_err(|e| format!("{e} ({})", device.describe()))?;
-    let targets: Vec<Target> = session
-        .targets
-        .as_slice()
-        .iter()
-        .map(target_words)
-        .collect();
-    program.set_targets(&targets)?;
-    Ok((device.describe(), program))
+    let (generation, targets) = session.targets();
+    program.set_targets(&target_table(&targets))?;
+    Ok((device.describe(), program, generation))
+}
+
+fn target_table(targets: &Targets) -> Vec<Target> {
+    targets.as_slice().iter().map(target_words).collect()
 }
 
 /// Aim the kernel at one known candidate's address and check that the
