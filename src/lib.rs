@@ -68,6 +68,16 @@ pub fn run(config: Config) -> Result<Vec<Hit>, String> {
         ),
         None => None,
     };
+    if let plan::Guard::CreateXOpen { .. } = config.plan.guard {
+        eprintln!(
+            "warning: this salt is tied to no caller, so anyone who sees it can call CreateX \
+             with it first{}",
+            match config.plan.scheme {
+                plan::Scheme::Create3 => " and deploy different code to the address",
+                plan::Scheme::Create2 => "",
+            }
+        );
+    }
     let mode = if config.quiet {
         StatusMode::Quiet
     } else if std::io::stderr().is_terminal() {

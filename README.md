@@ -47,7 +47,10 @@ The salt is `--caller` (20 bytes, zero when omitted) followed by 12 mined bytes.
 | `--scheme create2 --factory <F> --init-code-hash <H>` | plain CREATE2 |
 | `--scheme create2 --factory 0xba5E…ba5Ed --caller <C> --init-code-hash <H>` | `CreateX.deployCreate2` (guarded salt) |
 | `--scheme create3 --caller <C>` | `CreateX.deployCreate3` (guarded salt) |
+| `--scheme create3 --guard createx-open` | `CreateX.deployCreate3` with a salt tied to no caller (see below) |
 | `--scheme create3 --factory <F>` | solmate or Solady `CREATE3` used by contract `F` with the salt as given |
+
+`--guard createx-open` mines the CreateX salts that start with the zero address in place of a caller (with `--chain-id`, byte 20 is `0x01` and the address is bound to that chain). CreateX accepts such a salt from anyone, so whoever sees it can deploy to the address first, and with CREATE3 they can deploy different code there. Use it only when that is acceptable; saltmill prints a warning when it mines one.
 
 The CreateX guard is applied whenever the factory is CreateX, because CreateX always applies it; `--guard none|createx` overrides that for forks and other deployments. `--proxy-init-code-hash` covers CREATE3 factories with a different proxy.
 

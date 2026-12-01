@@ -54,6 +54,11 @@ pub enum Guard {
     /// and byte 20 selects cross-chain redeploy protection. With a chain id
     /// the guard also hashes it, so the address differs per chain.
     CreateX { chain_id: Option<u64> },
+    /// CreateX's `_guard` for a salt tied to no caller: bytes 0..20 are zero.
+    /// With a chain id (byte 20 = 0x01) the guard hashes the chain id and the
+    /// salt; without one it hashes the salt alone. Whoever calls CreateX with
+    /// such a salt first gets the address.
+    CreateXOpen { chain_id: Option<u64> },
 }
 
 /// The first message hashed for a candidate, as sponge lanes, plus where the
@@ -99,10 +104,18 @@ impl Plan {
         init_code_hash: [u8; 32],
     ) -> Self {
         let mut salt_base = [0u8; 32];
-        salt_base[..20].copy_from_slice(&caller);
         let free_start = match guard {
-            Guard::None => 20,
+            Guard::None => {
+                salt_base[..20].copy_from_slice(&caller);
+                20
+            }
             Guard::CreateX { chain_id } => {
+                salt_base[..20].copy_from_slice(&caller);
+                salt_base[20] = chain_id.is_some() as u8;
+                21
+            }
+            // the zero address in the caller's place, whoever calls
+            Guard::CreateXOpen { chain_id } => {
                 salt_base[20] = chain_id.is_some() as u8;
                 21
             }
@@ -149,17 +162,29 @@ impl Plan {
     /// always the preimage's last 32 bytes. Allocation-free: the scalar miner
     /// builds one per candidate.
     fn guard_message(&self, salt: &[u8; 32]) -> Option<([u8; 96], usize)> {
-        let Guard::CreateX { chain_id } = self.guard else {
-            return None;
-        };
-        // abi.encode(caller, salt), or abi.encode(caller, chainId, salt)
         let mut message = [0u8; 96];
-        message[12..32].copy_from_slice(&self.caller);
-        let mut len = 32;
-        if let Some(chain_id) = chain_id {
-            message[56..64].copy_from_slice(&chain_id.to_be_bytes());
-            len = 64;
-        }
+        let len = match self.guard {
+            Guard::None => return None,
+            // abi.encode(caller, salt), or abi.encode(caller, chainId, salt)
+            Guard::CreateX { chain_id } => {
+                message[12..32].copy_from_slice(&self.caller);
+                match chain_id {
+                    Some(chain_id) => {
+                        message[56..64].copy_from_slice(&chain_id.to_be_bytes());
+                        64
+                    }
+                    None => 32,
+                }
+            }
+            // abi.encode(chainId, salt), or abi.encode(salt)
+            Guard::CreateXOpen { chain_id } => match chain_id {
+                Some(chain_id) => {
+                    message[24..32].copy_from_slice(&chain_id.to_be_bytes());
+                    32
+                }
+                None => 0,
+            },
+        };
         message[len..len + 32].copy_from_slice(salt);
         Some((message, len + 32))
     }
@@ -276,6 +301,22 @@ pub(crate) mod tests {
                 CREATEX,
                 caller,
                 proxy_hash(),
+            ),
+            Plan::new(
+                Scheme::Create3,
+                Guard::CreateXOpen { chain_id: None },
+                CREATEX,
+                [0; 20],
+                proxy_hash(),
+            ),
+            Plan::new(
+                Scheme::Create2,
+                Guard::CreateXOpen {
+                    chain_id: Some(8453),
+                },
+                CREATEX,
+                [0; 20],
+                init,
             ),
         ]
     }
@@ -400,6 +441,71 @@ pub(crate) mod tests {
         );
     }
 
+    /// Salts tied to no caller. Each address is what a simulated call to
+    /// CreateX returned on 2026-12-01 (`cast call --from <any account>`), on
+    /// mainnet unless noted; the first was the same from two callers.
+    #[test]
+    fn createx_open_salts_match_mainnet_and_base() {
+        // keccak256(0x600160005360016000f3), the init code the simulations used
+        let init =
+            parse_fixed("0x67d9fa62dfd3ac175f5ffed16431df369766ff2b5a485550da805608bea04d31")
+                .unwrap();
+        let any_chain =
+            parse_fixed::<32>("0x0000000000000000000000000000000000000000000102030405060708090a0b")
+                .unwrap();
+        let one_chain =
+            parse_fixed::<32>("0x0000000000000000000000000000000000000000010102030405060708090a0b")
+                .unwrap();
+        let address = |scheme, chain_id, salt: &[u8; 32]| {
+            let hash = match scheme {
+                Scheme::Create2 => init,
+                Scheme::Create3 => proxy_hash(),
+            };
+            let plan = Plan::new(
+                scheme,
+                Guard::CreateXOpen { chain_id },
+                CREATEX,
+                [0; 20],
+                hash,
+            );
+            assert!(plan.accepts(salt));
+            checksum(&plan.address(salt))
+        };
+
+        assert_eq!(
+            address(Scheme::Create3, None, &any_chain),
+            "0x690b81ab59c8A5b7289048b6A467a4355B639De1"
+        );
+        assert_eq!(
+            address(Scheme::Create2, None, &any_chain),
+            "0xd9E11CBaF21D25B9395C69aB3122A196675BaA0c"
+        );
+        assert_eq!(
+            address(Scheme::Create3, Some(1), &one_chain),
+            "0xf57523828C8e01955d91ed196Ca077Ef66523518"
+        );
+        assert_eq!(
+            address(Scheme::Create2, Some(1), &one_chain),
+            "0xDc3CC3a5E4F550305c90a9461Afb4B77E27f1802"
+        );
+        // Base
+        assert_eq!(
+            address(Scheme::Create3, Some(8453), &one_chain),
+            "0x437Cc8A62ab9b60BdbF1E41313740bD09F731ECb"
+        );
+
+        // the flag byte decides the guard branch, so each plan refuses the
+        // other's salts
+        let open = Plan::new(
+            Scheme::Create3,
+            Guard::CreateXOpen { chain_id: None },
+            CREATEX,
+            [0; 20],
+            proxy_hash(),
+        );
+        assert!(!open.accepts(&one_chain));
+    }
+
     #[test]
     fn unguarded_create3_matches_cast() {
         let mut factory = [0u8; 20];
@@ -453,5 +559,13 @@ pub(crate) mod tests {
         assert_eq!((job.ctr_lane, job.ctr_shift), (11, 0));
         // the chain id is big-endian in bytes 56..64, i.e. lane 7
         assert_eq!(job.first[7], u64::MAX);
+
+        // open CreateX salt: the 32-byte preimage is the salt, counter 24..32
+        let job = plans[7].lane_job(&[0; 3]);
+        assert_eq!((job.ctr_lane, job.ctr_shift), (3, 0));
+        // with a chain id it follows one word, counter 56..64
+        let job = plans[8].lane_job(&[0; 3]);
+        assert_eq!((job.ctr_lane, job.ctr_shift), (7, 0));
+        assert_eq!(job.first[3], 8453u64.swap_bytes());
     }
 }

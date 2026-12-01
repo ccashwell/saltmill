@@ -218,6 +218,9 @@ pub enum GuardArg {
     None,
     /// CreateX: the salt is hashed with the caller (and --chain-id)
     Createx,
+    /// CreateX with a salt tied to no caller: it is hashed alone (or with
+    /// --chain-id), and whoever calls CreateX with it first gets the address
+    CreatexOpen,
 }
 
 /// Which processors mine.
@@ -335,6 +338,9 @@ impl Config {
             Some(GuardArg::Createx) => Guard::CreateX {
                 chain_id: args.chain_id,
             },
+            Some(GuardArg::CreatexOpen) => Guard::CreateXOpen {
+                chain_id: args.chain_id,
+            },
             // CreateX always guards, so a salt mined without the guard
             // would not deploy where the miner said
             None if args
@@ -356,6 +362,16 @@ impl Config {
                      account into the address",
                 )?,
             ),
+            Guard::CreateXOpen { .. } => {
+                if args.caller.is_some() {
+                    return Err(
+                        "--caller does not apply to --guard createx-open: the salt is tied to \
+                         no caller (use --guard createx to reserve the address for one)"
+                            .into(),
+                    );
+                }
+                (args.factory.unwrap_or(CREATEX), [0u8; 20])
+            }
             Guard::None => {
                 if args.chain_id.is_some() {
                     return Err("--chain-id only applies to the CreateX guard".into());
@@ -730,6 +746,23 @@ mod tests {
         .unwrap();
         assert_eq!(forced.plan.guard, Guard::CreateX { chain_id: None });
         assert_eq!(forced.plan.factory, parse_fixed::<20>(FACTORY).unwrap());
+
+        // a salt tied to no caller
+        let open = config(&["-s", "create3", "--guard", "createx-open", "--prefix", "00"]).unwrap();
+        assert_eq!(open.plan.guard, Guard::CreateXOpen { chain_id: None });
+        assert_eq!((open.plan.factory, open.plan.caller), (CREATEX, [0; 20]));
+        assert!(config(&[
+            "-s",
+            "create3",
+            "--guard",
+            "createx-open",
+            "-c",
+            CALLER,
+            "--prefix",
+            "00",
+        ])
+        .unwrap_err()
+        .contains("--caller does not apply"));
 
         assert!(config(&[
             "-s",

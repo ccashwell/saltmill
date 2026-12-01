@@ -47,6 +47,7 @@ impl Hit {
         let (guard, chain_id) = match plan.guard {
             Guard::None => ("none", None),
             Guard::CreateX { chain_id } => ("createx", chain_id),
+            Guard::CreateXOpen { chain_id } => ("createx-open", chain_id),
         };
         serde_json::json!({
             "salt": format!("0x{}", hex(&self.salt)),
@@ -340,7 +341,7 @@ impl Session {
         let mut lines = vec![style(format!("saltmill {rule}")).cyan().to_string()];
         lines.push(format!("{} {}", label("scheme"), scheme_label(plan)));
         lines.push(format!("{} {}", label("factory"), checksum(&plan.factory)));
-        if plan.guard != Guard::None || plan.caller != [0u8; 20] {
+        if matches!(plan.guard, Guard::CreateX { .. }) || plan.caller != [0u8; 20] {
             lines.push(format!("{} {}", label("caller"), checksum(&plan.caller)));
         }
         let hash_label = match plan.scheme {
@@ -411,15 +412,19 @@ pub fn scheme_label(plan: &Plan) -> String {
         Scheme::Create3 => "CREATE3",
     };
     let mined = plan.mined_bytes();
+    let chain = |chain_id: Option<u64>| match chain_id {
+        Some(chain_id) => format!("chain {chain_id} only"),
+        None => "any chain".to_string(),
+    };
     match plan.guard {
         Guard::None => format!("{scheme} \u{00b7} raw salt, {mined} bytes mined"),
-        Guard::CreateX { chain_id: None } => format!(
-            "{scheme} via CreateX \u{00b7} permissioned salt, {mined} bytes mined, any chain"
+        Guard::CreateX { chain_id } => format!(
+            "{scheme} via CreateX \u{00b7} permissioned salt, {mined} bytes mined, {}",
+            chain(chain_id)
         ),
-        Guard::CreateX {
-            chain_id: Some(chain_id),
-        } => format!(
-            "{scheme} via CreateX \u{00b7} permissioned salt, {mined} bytes mined, chain {chain_id} only"
+        Guard::CreateXOpen { chain_id } => format!(
+            "{scheme} via CreateX \u{00b7} open salt (any caller), {mined} bytes mined, {}",
+            chain(chain_id)
         ),
     }
 }
