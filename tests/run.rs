@@ -292,3 +292,39 @@ fn json_hits_carry_what_derives_them() {
         assert_eq!(checked[0].address, hit.address);
     }
 }
+
+/// Repeated --prefix flags are alternatives; the default compute mode puts
+/// the whole table through the GPU kernel where there is one.
+#[test]
+fn alternative_prefixes_are_all_mined() {
+    let hits = run(&[
+        "-s",
+        "create3",
+        "-c",
+        CALLER,
+        "--prefix",
+        "aaa",
+        "--prefix",
+        "bbb",
+        "--prefix",
+        "ccc",
+        "-n",
+        "24",
+        "--gpu-batch-bits",
+        "16",
+        "-q",
+    ])
+    .unwrap();
+    assert_eq!(hits.len(), 24);
+    let mut seen = std::collections::BTreeSet::new();
+    for hit in hits {
+        let address = checksum(&hit.address).to_lowercase();
+        assert!(
+            ["0xaaa", "0xbbb", "0xccc"].contains(&&address[..5]),
+            "{address}"
+        );
+        seen.insert(address[..5].to_string());
+    }
+    // 24 hits all on one of three equally likely prefixes: 3^-23
+    assert!(seen.len() > 1);
+}

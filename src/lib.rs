@@ -88,7 +88,7 @@ pub fn run(config: Config) -> Result<Vec<Hit>, String> {
     let session = Arc::new(
         Session::new(
             config.plan.clone(),
-            config.criteria,
+            config.targets.clone(),
             config.count,
             output,
             mode,
@@ -292,10 +292,10 @@ fn check(config: &Config, salt: [u8; 32]) -> Result<Hit, String> {
     } else {
         println!("{}", hit.line());
     }
-    if !config.criteria.matches(&hit.address) {
+    if !config.targets.matches(&hit.address) {
         return Err(format!(
             "the address does not meet the target {}",
-            config.criteria
+            config.targets
         ));
     }
     Ok(hit)

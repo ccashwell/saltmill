@@ -119,13 +119,13 @@ pub fn run(config: &Config, spec: BenchSpec) -> Result<(), String> {
 fn measure_cell(config: &Config, scheme: Scheme, compute: Compute, seconds: u64) -> Cell {
     let mut cell_config = config.clone();
     cell_config.plan = plan(scheme);
-    cell_config.criteria = criteria();
+    cell_config.targets = criteria().into();
     cell_config.compute = compute;
     cell_config.bench = None;
 
     let session = Arc::new(Session::new(
         cell_config.plan.clone(),
-        cell_config.criteria,
+        cell_config.targets.clone(),
         1,
         None,
         StatusMode::Quiet,

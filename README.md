@@ -58,12 +58,12 @@ The CreateX guard is applied whenever the factory is CreateX, because CreateX al
 
 ### Targets
 
-All targets given must hold at once.
+All targets given must hold at once. `--prefix` and `--suffix` can be repeated to accept any one of several: `--prefix c0ffee --prefix decaf0` takes whichever turns up first, and with several of both, every prefix and suffix pairing is accepted (8 alternatives at most). Each added alternative of the same length makes a hit proportionally more likely at no cost in speed.
 
 | Flag | Address must |
 |---|---|
-| `--prefix <HEX>` | start with these hex characters (odd lengths allowed) |
-| `--suffix <HEX>` | end with these hex characters |
+| `--prefix <HEX>` | start with these hex characters (odd lengths allowed; repeatable) |
+| `--suffix <HEX>` | end with these hex characters (repeatable) |
 | `--case-sensitive` | have the letters of `--prefix` and `--suffix` in the case typed, in its checksummed (EIP-55) form |
 | `--hook-flags <FLAGS>` | have `address & 0x3fff == FLAGS`, the 14 Uniswap v4 hook permission bits |
 | `--leading-zero-bytes <N>` | start with at least N zero bytes |

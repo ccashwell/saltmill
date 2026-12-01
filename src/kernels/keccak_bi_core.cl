@@ -20,9 +20,10 @@
 *   create2               address = keccak256(0xff ++ factory ++ salt ++ hash)[12..]
 *   create  (HAS_CREATE)  address = keccak256(0xd6 0x94 ++ address ++ 0x01)[12..]
 *
-* The target is a runtime input rather than a compiled-in constant: eleven
-* words holding a mask and a value for each of the five little-endian
-* address words, then the minimum number of zero address bytes. Testing it
+* The targets are a runtime input rather than compiled-in constants: a count
+* and a table of eleven-word entries, each a mask and a value for each of
+* the five little-endian address words, then the minimum number of zero
+* address bytes. A candidate that meets any entry is a hit. Testing them
 * costs a fraction of a percent of a candidate, and it lets the host check
 * the very kernel it is about to mine with against a known answer.
 *
@@ -229,8 +230,10 @@ ae[24] = 0; ao[24] = 0;
   (uint)(((w) & 0x000000ffu) == 0u) + (uint)(((w) & 0x0000ff00u) == 0u) + \
   (uint)(((w) & 0x00ff0000u) == 0u) + (uint)(((w) & 0xff000000u) == 0u))
 
-// derive one candidate's address and report whether it meets the target
-static inline bool hashAndCheck(uint gid, uint dn, SPACE_CONSTANT uint const *target)
+// derive one candidate's address and report whether it meets any of the
+// `count` targets
+static inline bool hashAndCheck(
+  uint gid, uint dn, uint count, SPACE_CONSTANT uint const *targets)
 {
   uint ae[25];
   uint ao[25];
@@ -355,11 +358,19 @@ static inline bool hashAndCheck(uint gid, uint dn, SPACE_CONSTANT uint const *ta
   w[3] = shuffle((l3e & 0xffffu) | ((l3o & 0xffffu) << 16));
   w[4] = shuffle((l3e >> 16) | (l3o & 0xffff0000u));
 
-  return ((w[0] & target[0]) == target[5])
-    && ((w[1] & target[1]) == target[6])
-    && ((w[2] & target[2]) == target[7])
-    && ((w[3] & target[3]) == target[8])
-    && ((w[4] & target[4]) == target[9])
-    && (zeroBytes(w[0]) + zeroBytes(w[1]) + zeroBytes(w[2]) + zeroBytes(w[3]) + zeroBytes(w[4])
-        >= target[10]);
+  // the zero bytes are only counted for a candidate whose masked words
+  // already match, which is rare
+  for (uint t = 0u; t < count; t++) {
+    SPACE_CONSTANT uint const *target = targets + 11u * t;
+    if (((w[0] & target[0]) == target[5])
+      && ((w[1] & target[1]) == target[6])
+      && ((w[2] & target[2]) == target[7])
+      && ((w[3] & target[3]) == target[8])
+      && ((w[4] & target[4]) == target[9])
+      && (zeroBytes(w[0]) + zeroBytes(w[1]) + zeroBytes(w[2]) + zeroBytes(w[3]) + zeroBytes(w[4])
+          >= target[10])) {
+      return true;
+    }
+  }
+  return false;
 }

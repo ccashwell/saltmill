@@ -6,6 +6,7 @@
 //! elsewhere it falls back to one candidate at a time through the CRYPTOGAMS
 //! assembly keccak.
 
+use crate::pattern::{Criteria, Targets};
 use crate::session::Session;
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -87,9 +88,34 @@ pub fn spawn(
         .collect()
 }
 
+/// The targets in the form the inner loop tests.
+enum Fast {
+    One(Criteria),
+    Any(Targets),
+}
+
+impl Fast {
+    fn new(targets: &Targets) -> Self {
+        match targets.as_slice() {
+            [only] => Fast::One(*only),
+            _ => Fast::Any(targets.clone()),
+        }
+    }
+
+    #[inline(always)]
+    fn matches(&self, address: &[u8; 20]) -> bool {
+        match self {
+            Fast::One(criteria) => criteria.matches(address),
+            Fast::Any(targets) => targets.matches(address),
+        }
+    }
+}
+
 fn worker(session: &Session, tag: &[u8], index: u64, kernel: Kernel) {
     let plan = &session.plan;
-    let criteria = &session.criteria;
+    // a copy on the stack: the test runs once per candidate, and with one
+    // target (the usual case) it should not go through the list
+    let targets = Fast::new(&session.targets);
     // each thread owns the counters whose top byte is its index
     let mut counter = index << 56;
 
@@ -102,10 +128,10 @@ fn worker(session: &Session, tag: &[u8], index: u64, kernel: Kernel) {
                 // detection of the sha3 feature
                 let (first, second) =
                     unsafe { crate::keccak_x2::address_pair(&job, counter, counter + 1) };
-                if criteria.matches(&first) {
+                if targets.matches(&first) {
                     session.submit(plan.salt(tag, counter), "cpu");
                 }
-                if criteria.matches(&second) {
+                if targets.matches(&second) {
                     session.submit(plan.salt(tag, counter + 1), "cpu");
                 }
                 counter = counter.wrapping_add(2);
@@ -119,7 +145,7 @@ fn worker(session: &Session, tag: &[u8], index: u64, kernel: Kernel) {
     while !session.stopped() {
         for _ in 0..CHUNK {
             let salt = plan.salt(tag, counter);
-            if criteria.matches(&plan.address(&salt)) {
+            if targets.matches(&plan.address(&salt)) {
                 session.submit(salt, "cpu");
             }
             counter = counter.wrapping_add(1);
@@ -131,7 +157,7 @@ fn worker(session: &Session, tag: &[u8], index: u64, kernel: Kernel) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pattern::{Criteria, Pattern};
+    use crate::pattern::Pattern;
     use crate::plan::tests::all_plans;
     use crate::session::StatusMode;
 

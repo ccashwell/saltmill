@@ -2,7 +2,7 @@
 //! the verified hits, and the status display.
 
 use crate::keccak::{checksum, hex};
-use crate::pattern::Criteria;
+use crate::pattern::Targets;
 use crate::plan::{Guard, Plan, Scheme};
 use console::{style, Term};
 use std::collections::VecDeque;
@@ -80,7 +80,7 @@ struct State {
 
 pub struct Session {
     pub plan: Plan,
-    pub criteria: Criteria,
+    pub targets: Targets,
     /// hits to collect before stopping; 0 means run until interrupted
     want: u64,
     tried: AtomicU64,
@@ -100,16 +100,17 @@ const RATE_WINDOW: Duration = Duration::from_secs(5);
 impl Session {
     pub fn new(
         plan: Plan,
-        criteria: Criteria,
+        targets: impl Into<Targets>,
         want: u64,
         output: Option<File>,
         mode: StatusMode,
     ) -> Self {
         let now = Instant::now();
+        let targets = targets.into();
         Self {
-            difficulty_bits: criteria.difficulty_bits(),
+            difficulty_bits: targets.difficulty_bits(),
             plan,
-            criteria,
+            targets,
             want,
             tried: AtomicU64::new(0),
             stop: AtomicBool::new(false),
@@ -181,7 +182,7 @@ impl Session {
     /// than letting it keep mining with a kernel that cannot be trusted.
     pub fn submit(&self, salt: [u8; 32], source: &str) {
         let address = self.plan.address(&salt);
-        if !self.criteria.matches_bits(&address) {
+        if !self.targets.matches_bits(&address) {
             self.fail(format!(
                 "the {source} miner reported salt 0x{} but it derives {}, which does not match \
                  the target; this is a bug in that backend",
@@ -192,7 +193,7 @@ impl Session {
         }
         // right bits, wrong capitals: the GPU kernel cannot see the checksum,
         // so it reports these and they are passed over here
-        if !self.criteria.case.matches(&address) {
+        if !self.targets.matches(&address) {
             return;
         }
 
@@ -356,12 +357,22 @@ impl Session {
         for (name, description) in &state.miners {
             lines.push(format!("{} {}", label(name), description));
         }
-        lines.push(format!(
-            "{} {}   {}",
-            label("target"),
-            style(&self.criteria).green(),
-            dim(format!("1 in 2^{:.1}", self.difficulty_bits))
-        ));
+        let alternatives = self.targets.as_slice();
+        for (i, criteria) in alternatives.iter().enumerate() {
+            let mut line = format!(
+                "{} {}",
+                label(if i == 0 { "target" } else { "or" }),
+                style(criteria).green()
+            );
+            if i + 1 == alternatives.len() {
+                let _ = write!(
+                    line,
+                    "   {}",
+                    dim(format!("1 in 2^{:.1}", self.difficulty_bits))
+                );
+            }
+            lines.push(line);
+        }
         lines.push(dim(format!("{rule}{}", "\u{2500}".repeat(9))));
 
         let found = match self.want {
@@ -471,7 +482,7 @@ pub fn fmt_duration(secs: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pattern::Pattern;
+    use crate::pattern::{Criteria, Pattern};
     use crate::plan::tests::all_plans;
 
     fn session(want: u64) -> Session {
@@ -489,7 +500,7 @@ mod tests {
     fn salts(session: &Session, matching: bool) -> impl Iterator<Item = [u8; 32]> + '_ {
         (0u64..)
             .map(|counter| session.plan.salt(&[0; 3], counter))
-            .filter(move |salt| session.criteria.matches(&session.plan.address(salt)) == matching)
+            .filter(move |salt| session.targets.matches(&session.plan.address(salt)) == matching)
     }
 
     #[test]
@@ -523,13 +534,21 @@ mod tests {
     #[test]
     fn submit_passes_over_a_salt_with_the_wrong_checksum_case() {
         let mut session = session(1);
-        session.criteria.pattern = Pattern::from_suffix(&[0xa]);
+        let suffix = Criteria {
+            pattern: Pattern::from_suffix(&[0xa]),
+            ..Default::default()
+        };
+        session.targets = suffix.into();
         let candidates: Vec<_> = salts(&session, true).take(40).collect();
         let lower = |salt: &[u8; 32]| checksum(&session.plan.address(salt)).ends_with('a');
         let wrong = *candidates.iter().find(|salt| !lower(salt)).unwrap();
         let right = *candidates.iter().find(|salt| lower(salt)).unwrap();
 
-        session.criteria.case = crate::pattern::Case::from_suffix("a");
+        session.targets = Criteria {
+            case: crate::pattern::Case::from_suffix("a"),
+            ..suffix
+        }
+        .into();
         session.submit(wrong, "gpu");
         assert!(!session.stopped());
         session.submit(right, "gpu");

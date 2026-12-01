@@ -300,6 +300,71 @@ impl fmt::Display for Criteria {
     }
 }
 
+/// The most alternatives a run can mine for at once: the size of the GPU
+/// kernel's target table.
+pub const MAX_TARGETS: usize = 8;
+
+/// One or more alternative criteria; an address is a hit when it meets any
+/// one of them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Targets(Vec<Criteria>);
+
+impl Targets {
+    pub fn new(alternatives: Vec<Criteria>) -> Result<Self, String> {
+        match alternatives.len() {
+            0 => Err("no target given".into()),
+            n if n > MAX_TARGETS => Err(format!(
+                "{n} alternative targets, but at most {MAX_TARGETS} can be mined at once"
+            )),
+            _ => Ok(Self(alternatives)),
+        }
+    }
+
+    pub fn as_slice(&self) -> &[Criteria] {
+        &self.0
+    }
+
+    #[inline]
+    pub fn matches(&self, address: &[u8; 20]) -> bool {
+        self.0.iter().any(|criteria| criteria.matches(address))
+    }
+
+    /// Whether the address passes what the mining kernels test for at
+    /// least one alternative (see `Criteria::matches_bits`).
+    pub fn matches_bits(&self, address: &[u8; 20]) -> bool {
+        self.0.iter().any(|criteria| criteria.matches_bits(address))
+    }
+
+    /// -log2 of the probability that a random address is a hit, taking the
+    /// alternatives as disjoint (overlap makes hits slightly rarer).
+    pub fn difficulty_bits(&self) -> f64 {
+        let chance: f64 = self
+            .0
+            .iter()
+            .map(|criteria| 0.5f64.powf(criteria.difficulty_bits()))
+            .sum();
+        -chance.min(1.0).log2()
+    }
+}
+
+impl From<Criteria> for Targets {
+    fn from(criteria: Criteria) -> Self {
+        Self(vec![criteria])
+    }
+}
+
+impl fmt::Display for Targets {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (i, criteria) in self.0.iter().enumerate() {
+            if i > 0 {
+                write!(f, " or ")?;
+            }
+            write!(f, "{criteria}")?;
+        }
+        Ok(())
+    }
+}
+
 /// Number of zero bytes in the address.
 pub fn zero_bytes(address: &[u8; 20]) -> usize {
     address.iter().filter(|&&b| b == 0).count()
@@ -518,6 +583,35 @@ mod tests {
             criteria.to_string(),
             "0xc0FFeexxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx (case-sensitive)"
         );
+    }
+
+    #[test]
+    fn targets_are_met_by_any_alternative() {
+        let prefix = |nibbles: &[u8]| Criteria {
+            pattern: Pattern::from_prefix(nibbles),
+            ..Default::default()
+        };
+        let targets = Targets::new(vec![prefix(&[0xa, 0xa]), prefix(&[0xb, 0xb])]).unwrap();
+        let mut address = [0x11u8; 20];
+        assert!(!targets.matches(&address));
+        address[0] = 0xbb;
+        assert!(targets.matches(&address) && targets.matches_bits(&address));
+        address[0] = 0xaa;
+        assert!(targets.matches(&address));
+
+        // two disjoint one-in-256 targets: one in 128
+        assert!((targets.difficulty_bits() - 7.0).abs() < 1e-9);
+        assert_eq!(Targets::from(prefix(&[0xa])).difficulty_bits(), 4.0);
+        assert_eq!(
+            targets.to_string(),
+            format!("0xaa{0} or 0xbb{0}", "x".repeat(38))
+        );
+
+        assert!(Targets::new(Vec::new()).is_err());
+        assert!(Targets::new(vec![prefix(&[1]); MAX_TARGETS]).is_ok());
+        assert!(Targets::new(vec![prefix(&[1]); MAX_TARGETS + 1])
+            .unwrap_err()
+            .contains("at most 8"));
     }
 
     #[test]

@@ -6,7 +6,7 @@
 //! storage mode, so the inputs are written and the solutions are read back
 //! without any copies, and each dispatch simply blocks on completion.
 
-use super::{Device, Flavor, Found, Program, Target, MAX_SOLUTIONS};
+use super::{write_targets, Device, Flavor, Found, Program, Target, INPUT_WORDS, MAX_SOLUTIONS};
 use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
@@ -15,9 +15,6 @@ use objc2_metal::{
     MTLComputeCommandEncoder, MTLComputePipelineState, MTLCopyAllDevices,
     MTLCreateSystemDefaultDevice, MTLDevice, MTLLibrary, MTLResourceOptions, MTLSize,
 };
-
-/// The kernel's input buffer: the nonce and the eleven target words.
-const INPUT_WORDS: usize = 12;
 
 type Object<T> = Retained<ProtocolObject<T>>;
 
@@ -99,7 +96,7 @@ impl Device for MetalDevice {
 struct MetalProgram {
     queue: Object<dyn MTLCommandQueue>,
     pipeline: Object<dyn MTLComputePipelineState>,
-    /// the dispatch nonce, then the target words
+    /// the dispatch nonce, then the target table
     input: Object<dyn MTLBuffer>,
     count: Object<dyn MTLBuffer>,
     slots: Object<dyn MTLBuffer>,
@@ -107,18 +104,20 @@ struct MetalProgram {
 }
 
 impl Program for MetalProgram {
-    fn set_target(&mut self, target: &Target) -> Result<(), String> {
+    fn set_targets(&mut self, targets: &[Target]) -> Result<(), String> {
         // SAFETY: input holds INPUT_WORDS u32s of shared storage owned by
         // self, and no command buffer is in flight between dispatches
-        unsafe {
-            let words = self.input.contents().cast::<u32>().as_ptr();
-            std::ptr::copy_nonoverlapping(target.as_ptr(), words.add(1), target.len());
-        }
-        Ok(())
+        let words = unsafe {
+            std::slice::from_raw_parts_mut(
+                self.input.contents().cast::<u32>().as_ptr(),
+                INPUT_WORDS,
+            )
+        };
+        write_targets(&mut words[1..], targets)
     }
 
     fn dispatch(&mut self, nonce: u32, size: u32) -> Result<Found, String> {
-        // SAFETY: as in set_target; count is 4 bytes of shared storage
+        // SAFETY: as in set_targets; count is 4 bytes of shared storage
         unsafe {
             self.input.contents().cast::<u32>().as_ptr().write(nonce);
             self.count.contents().cast::<u32>().as_ptr().write(0);

@@ -3,7 +3,7 @@
 use crate::cpu::{CpuKernel, MAX_THREADS};
 use crate::gpu::Backend;
 use crate::keccak::{keccak256, parse_fixed, parse_hex};
-use crate::pattern::{parse_nibbles, Case, Criteria, Pattern, HOOK_FLAG_MASK};
+use crate::pattern::{parse_nibbles, Case, Criteria, Pattern, Targets, HOOK_FLAG_MASK};
 use crate::plan::{Guard, Plan, Scheme, CREATE3_PROXY_INIT_CODE, CREATEX, FACTORIES};
 use clap::Parser;
 use std::path::PathBuf;
@@ -87,13 +87,16 @@ pub struct Args {
     #[arg(long, value_name = "HASH", value_parser = parse_fixed::<32>, help_heading = "Derivation")]
     pub proxy_init_code_hash: Option<[u8; 32]>,
 
-    /// Address must start with these hex characters (odd lengths allowed)
+    /// Address must start with these hex characters (odd lengths allowed).
+    /// Repeat the flag to accept any one of several prefixes
     #[arg(long, value_name = "HEX", help_heading = "Target")]
-    pub prefix: Option<String>,
+    pub prefix: Vec<String>,
 
-    /// Address must end with these hex characters (odd lengths allowed)
+    /// Address must end with these hex characters (odd lengths allowed).
+    /// Repeat the flag to accept any one of several suffixes; with several
+    /// of both, every prefix and suffix pairing is accepted (8 at most)
     #[arg(long, value_name = "HEX", help_heading = "Target")]
-    pub suffix: Option<String>,
+    pub suffix: Vec<String>,
 
     /// Match the letters of --prefix and --suffix in the case typed, against
     /// the checksummed (EIP-55) form of the address
@@ -293,7 +296,7 @@ pub struct BenchSpec {
 #[derive(Clone, Debug)]
 pub struct Config {
     pub plan: Plan,
-    pub criteria: Criteria,
+    pub targets: Targets,
     pub count: u64,
     pub time_limit: Option<u64>,
     pub output: Option<PathBuf>,
@@ -327,7 +330,7 @@ impl Config {
             // the derivation and the target are the benchmark's own
             return Ok(Self {
                 plan: crate::bench::plan(scheme),
-                criteria: crate::bench::criteria(),
+                targets: crate::bench::criteria().into(),
                 count: 1,
                 time_limit: None,
                 output: None,
@@ -444,58 +447,69 @@ impl Config {
             }
         };
 
-        let mut pattern = Pattern::default();
-        if let Some(prefix) = &args.prefix {
-            pattern = pattern.merge(Pattern::from_prefix(&parse_nibbles(prefix, "prefix")?))?;
-        }
-        if let Some(suffix) = &args.suffix {
-            pattern = pattern.merge(Pattern::from_suffix(&parse_nibbles(suffix, "suffix")?))?;
-        }
+        // what every alternative shares
+        let mut shared = Pattern::default();
         if let Some(flags) = args.hook_flags {
-            pattern = pattern.merge(Pattern::from_hook_flags(flags))?;
+            shared = shared.merge(Pattern::from_hook_flags(flags))?;
         }
         if let Some(count) = args.leading_zero_bytes {
-            pattern = pattern.merge(Pattern::from_leading_zero_bytes(count as usize))?;
+            shared = shared.merge(Pattern::from_leading_zero_bytes(count as usize))?;
         }
-        let mut case = Case::default();
-        if args.case_sensitive {
-            if let Some(prefix) = &args.prefix {
-                case = case.merge(Case::from_prefix(prefix))?;
-            }
-            if let Some(suffix) = &args.suffix {
-                case = case.merge(Case::from_suffix(suffix))?;
-            }
-            if case.is_empty() {
-                return Err(
-                    "--case-sensitive needs a --prefix or --suffix with letters (a to f): \
-                     digits have no case"
-                        .into(),
-                );
+        // one alternative per pairing of a prefix with a suffix
+        let mut alternatives = Vec::new();
+        for prefix in each(&args.prefix) {
+            for suffix in each(&args.suffix) {
+                let mut pattern = shared;
+                let mut case = Case::default();
+                if let Some(prefix) = prefix {
+                    let nibbles = parse_nibbles(prefix, "prefix")?;
+                    pattern = pattern.merge(Pattern::from_prefix(&nibbles))?;
+                    case = case.merge(Case::from_prefix(prefix))?;
+                }
+                if let Some(suffix) = suffix {
+                    let nibbles = parse_nibbles(suffix, "suffix")?;
+                    pattern = pattern.merge(Pattern::from_suffix(&nibbles))?;
+                    case = case.merge(Case::from_suffix(suffix))?;
+                }
+                alternatives.push(Criteria {
+                    pattern,
+                    total_zero_bytes: args.total_zero_bytes.filter(|&n| n > 0),
+                    case: if args.case_sensitive {
+                        case
+                    } else {
+                        Case::default()
+                    },
+                });
             }
         }
-        let criteria = Criteria {
-            pattern,
-            total_zero_bytes: args.total_zero_bytes.filter(|&n| n > 0),
-            case,
-        };
+        if args.case_sensitive && alternatives.iter().all(|criteria| criteria.case.is_empty()) {
+            return Err(
+                "--case-sensitive needs a --prefix or --suffix with letters (a to f): digits \
+                 have no case"
+                    .into(),
+            );
+        }
         if args.check.is_none() {
-            if criteria.is_empty() {
+            if alternatives.iter().any(Criteria::is_empty) {
                 return Err("no target given: use --prefix, --suffix, --hook-flags, \
                      --leading-zero-bytes or --total-zero-bytes"
                     .into());
             }
-            if criteria.difficulty_bits().is_infinite() {
-                return Err(
-                    "no address can meet this target: the pattern fixes too many bytes to \
-                     non-zero values for --total-zero-bytes"
-                        .into(),
-                );
+            if let Some(criteria) = alternatives
+                .iter()
+                .find(|criteria| criteria.difficulty_bits().is_infinite())
+            {
+                return Err(format!(
+                    "no address can meet the target {criteria}: the pattern fixes too many \
+                     bytes to non-zero values for --total-zero-bytes"
+                ));
             }
         }
+        let targets = Targets::new(alternatives)?;
 
         Ok(Self {
             plan: Plan::new(scheme, guard, factory, caller, init_code_hash),
-            criteria,
+            targets,
             count: args.count,
             time_limit: args.time_limit,
             output: args.output,
@@ -511,6 +525,15 @@ impl Config {
             gpu_device: args.gpu_device,
             gpu_batch_bits: args.gpu_batch_bits,
         })
+    }
+}
+
+/// The values of a repeatable flag as alternatives, or the single
+/// alternative of leaving it out.
+fn each(given: &[String]) -> Vec<Option<&String>> {
+    match given {
+        [] => vec![None],
+        given => given.iter().map(Some).collect(),
     }
 }
 
@@ -813,20 +836,49 @@ mod tests {
         let with = |extra: &[&str]| config(&[&base[..], extra].concat());
 
         let combined = with(&["--prefix", "c0ffee", "--hook-flags", "0x00c0"]).unwrap();
-        assert_eq!(combined.criteria.pattern.bits(), 24 + 14);
+        assert_eq!(combined.targets.as_slice()[0].pattern.bits(), 24 + 14);
 
         let zeros = with(&["--leading-zero-bytes", "3", "--total-zero-bytes", "5"]).unwrap();
-        assert_eq!(zeros.criteria.pattern.bits(), 24);
-        assert_eq!(zeros.criteria.total_zero_bytes, Some(5));
+        assert_eq!(zeros.targets.as_slice()[0].pattern.bits(), 24);
+        assert_eq!(zeros.targets.as_slice()[0].total_zero_bytes, Some(5));
 
         let cased = with(&["--prefix", "C0ffee", "--suffix", "1D", "--case-sensitive"]).unwrap();
-        assert_eq!(cased.criteria.case.letters(), 6);
-        assert_eq!(cased.criteria.difficulty_bits(), 32.0 + 6.0);
-        assert!(with(&["--prefix", "C0ffee"])
-            .unwrap()
-            .criteria
+        assert_eq!(cased.targets.as_slice()[0].case.letters(), 6);
+        assert_eq!(cased.targets.difficulty_bits(), 32.0 + 6.0);
+        assert!(with(&["--prefix", "C0ffee"]).unwrap().targets.as_slice()[0]
             .case
             .is_empty());
+
+        // repeated flags are alternatives: every prefix with every suffix
+        let any = with(&[
+            "--prefix", "aa", "--prefix", "BB", "--suffix", "1", "--suffix", "2",
+        ])
+        .unwrap();
+        assert_eq!(any.targets.as_slice().len(), 4);
+        assert_eq!(
+            any.targets.as_slice()[2].to_string(),
+            format!("0xbb{}1", "x".repeat(37))
+        );
+        assert!((any.targets.difficulty_bits() - 10.0).abs() < 1e-9);
+        let mixed = with(&["--prefix", "aB", "--prefix", "12", "--case-sensitive"]).unwrap();
+        assert_eq!(mixed.targets.as_slice()[0].case.letters(), 2);
+        assert!(mixed.targets.as_slice()[1].case.is_empty());
+        let nine: Vec<String> = (1..=9)
+            .flat_map(|i| ["--prefix".into(), i.to_string()])
+            .collect();
+        let nine: Vec<&str> = nine.iter().map(String::as_str).collect();
+        assert!(with(&nine).unwrap_err().contains("at most 8"));
+        // an alternative that cannot be met is an error, not dropped
+        assert!(with(&[
+            "--prefix",
+            "00",
+            "--prefix",
+            "ff",
+            "--leading-zero-bytes",
+            "1"
+        ])
+        .unwrap_err()
+        .contains("conflicting"));
         assert!(with(&["--prefix", "1234", "--case-sensitive"])
             .unwrap_err()
             .contains("digits have no case"));
@@ -850,7 +902,7 @@ mod tests {
         let checked =
             config(&["-s", "create2", "-f", FACTORY, "-i", HASH, "--check", &salt]).unwrap();
         assert_eq!(checked.check, Some([0u8; 32]));
-        assert!(checked.criteria.is_empty());
+        assert!(checked.targets.as_slice()[0].is_empty());
     }
 
     #[test]

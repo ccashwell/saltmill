@@ -9,7 +9,7 @@
 //! `gid | nonce << 32`, where `gid` is the thread's position in the batch.
 
 use crate::keccak::{bit_interleave, block_lanes, RC};
-use crate::pattern::{Criteria, Pattern};
+use crate::pattern::{Criteria, Pattern, MAX_TARGETS};
 use crate::plan::{LaneJob, Plan};
 use crate::session::Session;
 use std::fmt::Write as _;
@@ -54,14 +54,19 @@ pub trait Device {
     fn compile(&self, source: &str) -> Result<Box<dyn Program>, String>;
 }
 
-/// The kernel's runtime target: a mask and a value for each of the five
-/// little-endian address words, then the minimum number of zero bytes.
+/// One of the kernel's runtime targets: a mask and a value for each of the
+/// five little-endian address words, then the minimum number of zero bytes.
 pub type Target = [u32; 11];
+
+/// The kernel's input buffer: the dispatch nonce, the number of targets,
+/// then room for the most targets a run can have.
+pub const INPUT_WORDS: usize = 2 + 11 * MAX_TARGETS;
 
 /// A compiled kernel with its buffers.
 pub trait Program {
-    /// Set what the following dispatches look for.
-    fn set_target(&mut self, target: &Target) -> Result<(), String>;
+    /// Set what the following dispatches look for: a candidate that meets
+    /// any one of up to `MAX_TARGETS` targets.
+    fn set_targets(&mut self, targets: &[Target]) -> Result<(), String>;
     /// Run `size` candidates under `nonce` and wait for the result.
     fn dispatch(&mut self, nonce: u32, size: u32) -> Result<Found, String>;
 }
@@ -155,7 +160,13 @@ fn prepare(session: &Session, config: &GpuConfig) -> Result<(String, Box<dyn Pro
     let mut program = device.compile(&kernel_source(&job, device.flavor()))?;
     self_test(program.as_mut(), &session.plan, &config.tag)
         .map_err(|e| format!("{e} ({})", device.describe()))?;
-    program.set_target(&target_words(&session.criteria))?;
+    let targets: Vec<Target> = session
+        .targets
+        .as_slice()
+        .iter()
+        .map(target_words)
+        .collect();
+    program.set_targets(&targets)?;
     Ok((device.describe(), program))
 }
 
@@ -170,17 +181,33 @@ pub fn self_test(program: &mut dyn Program, plan: &Plan, tag: &[u8]) -> Result<(
 
     let counter = GID as u64 | (NONCE as u64) << 32;
     let expected = plan.address(&plan.salt(tag, counter));
-    program.set_target(&target_words(&Criteria {
+    program.set_targets(&[target_words(&Criteria {
         pattern: Pattern::exact(&expected),
         total_zero_bytes: None,
         ..Default::default()
-    }))?;
+    })])?;
     let found = program.dispatch(NONCE, GRID)?;
     if found.gids != [GID] {
         return Err(format!(
             "GPU kernel self-test failed: expected candidate {GID:#x} to match, got {:?}",
             found.gids
         ));
+    }
+    Ok(())
+}
+
+/// The layout every backend gives its input buffer after the nonce: the
+/// number of targets, then the targets.
+pub(crate) fn write_targets(words: &mut [u32], targets: &[Target]) -> Result<(), String> {
+    if targets.is_empty() || targets.len() > MAX_TARGETS {
+        return Err(format!(
+            "the kernel takes 1 to {MAX_TARGETS} targets, got {}",
+            targets.len()
+        ));
+    }
+    words[0] = targets.len() as u32;
+    for (slot, target) in words[1..].chunks_exact_mut(11).zip(targets) {
+        slot.copy_from_slice(target);
     }
     Ok(())
 }
@@ -387,17 +414,21 @@ mod tests {
         program: &mut dyn Program,
         plan: &Plan,
         tag: &[u8],
-        criteria: &Criteria,
+        alternatives: &[Criteria],
         size: u32,
     ) {
         const NONCE: u32 = 0x8001_0203;
-        program.set_target(&target_words(criteria)).unwrap();
+        let targets: Vec<Target> = alternatives.iter().map(target_words).collect();
+        program.set_targets(&targets).unwrap();
         let found = program.dispatch(NONCE, size).unwrap();
 
         let expected: Vec<u32> = (0..size)
             .filter(|&gid| {
                 let counter = gid as u64 | (NONCE as u64) << 32;
-                criteria.matches(&plan.address(&plan.salt(tag, counter)))
+                let address = plan.address(&plan.salt(tag, counter));
+                alternatives
+                    .iter()
+                    .any(|criteria| criteria.matches(&address))
             })
             .collect();
         assert!(
@@ -428,8 +459,22 @@ mod tests {
             let source = kernel_source(&plan.lane_job(&tag), device.flavor());
             let mut program = device.compile(&source).unwrap();
             self_test(program.as_mut(), &plan, &tag).unwrap();
-            check_batch(program.as_mut(), &plan, &tag, &prefix, 1 << 16);
-            check_batch(program.as_mut(), &plan, &tag, &suffix_and_zeros, 1 << 12);
+            check_batch(program.as_mut(), &plan, &tag, &[prefix], 1 << 16);
+            check_batch(program.as_mut(), &plan, &tag, &[suffix_and_zeros], 1 << 12);
+            // any of several: a full table, with one entry no address in
+            // the batch meets and the rest contributing a few hits each
+            let mut table = vec![prefix, suffix_and_zeros];
+            table.push(Criteria {
+                pattern: Pattern::exact(&[0x5a; 20]),
+                ..Default::default()
+            });
+            for nibble in 0..MAX_TARGETS as u8 - 3 {
+                table.push(Criteria {
+                    pattern: Pattern::from_suffix(&[nibble, 0xe, 0xe]),
+                    ..Default::default()
+                });
+            }
+            check_batch(program.as_mut(), &plan, &tag, &table, 1 << 12);
         }
     }
 
@@ -467,7 +512,7 @@ mod tests {
         let tag = vec![0u8; plan.tag_len()];
         let source = kernel_source(&plan.lane_job(&tag), device.flavor());
         let mut program = device.compile(&source).unwrap();
-        program.set_target(&target_words(&criteria)).unwrap();
+        program.set_targets(&[target_words(&criteria)]).unwrap();
         let found = program.dispatch(7, 1 << 14).unwrap();
         assert_eq!(found.gids.len(), MAX_SOLUTIONS);
         assert!(found.count > 800 && found.count < 1250, "{}", found.count);

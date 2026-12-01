@@ -4,7 +4,7 @@
 //! OpenCL is a deprecated shim over Metal and about ten times slower than
 //! the native backend, so there it is only useful for checking the kernel.
 
-use super::{Device, Flavor, Found, Program, Target, MAX_SOLUTIONS};
+use super::{write_targets, Device, Flavor, Found, Program, Target, INPUT_WORDS, MAX_SOLUTIONS};
 use ocl::{Buffer, Context, Kernel, MemFlags, Platform, Queue};
 
 pub(super) struct OpenClDevice {
@@ -59,7 +59,7 @@ impl Device for OpenClDevice {
                     .len(len)
                     .build()
             };
-            let input = buffer(12, MemFlags::new().read_only())?;
+            let input = buffer(INPUT_WORDS, MemFlags::new().read_only())?;
             let count = buffer(1, MemFlags::new().read_write())?;
             let slots = buffer(MAX_SOLUTIONS, MemFlags::new().write_only())?;
             let kernel = Kernel::builder()
@@ -74,7 +74,7 @@ impl Device for OpenClDevice {
                 queue: self.queue.clone(),
                 kernel,
                 input,
-                words: [0; 12],
+                words: [0; INPUT_WORDS],
                 count,
                 slots,
             })
@@ -90,15 +90,15 @@ struct OpenClProgram {
     kernel: Kernel,
     input: Buffer<u32>,
     /// host copy of the input buffer: the dispatch nonce, then the target
-    words: [u32; 12],
+    /// table
+    words: [u32; INPUT_WORDS],
     count: Buffer<u32>,
     slots: Buffer<u32>,
 }
 
 impl Program for OpenClProgram {
-    fn set_target(&mut self, target: &Target) -> Result<(), String> {
-        self.words[1..].copy_from_slice(target);
-        Ok(())
+    fn set_targets(&mut self, targets: &[Target]) -> Result<(), String> {
+        write_targets(&mut self.words[1..], targets)
     }
 
     fn dispatch(&mut self, nonce: u32, size: u32) -> Result<Found, String> {
