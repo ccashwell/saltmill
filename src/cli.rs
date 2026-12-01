@@ -4,7 +4,7 @@ use crate::cpu::{CpuKernel, MAX_THREADS};
 use crate::gpu::Backend;
 use crate::keccak::{keccak256, parse_fixed, parse_hex};
 use crate::pattern::{parse_nibbles, Case, Criteria, Pattern, HOOK_FLAG_MASK};
-use crate::plan::{Guard, Plan, Scheme, CREATE3_PROXY_INIT_CODE, CREATEX};
+use crate::plan::{Guard, Plan, Scheme, CREATE3_PROXY_INIT_CODE, CREATEX, FACTORIES};
 use clap::Parser;
 use std::path::PathBuf;
 
@@ -33,9 +33,11 @@ pub struct Args {
     )]
     pub scheme: Option<Scheme>,
 
-    /// The contract that executes CREATE2. Defaults to CreateX with the
-    /// CreateX guard; required otherwise
-    #[arg(short, long, value_name = "ADDRESS", value_parser = parse_fixed::<20>, help_heading = "Derivation")]
+    /// The contract that executes CREATE2: an address, or one of the names
+    /// createx, arachnid (the deterministic deployment proxy `forge` uses),
+    /// safe-singleton, erc2470, immutable-create2. Defaults to CreateX with
+    /// the CreateX guard; required otherwise
+    #[arg(short, long, value_name = "ADDRESS|NAME", value_parser = parse_factory, help_heading = "Derivation")]
     pub factory: Option<[u8; 20]>,
 
     /// The account that will call the factory. It becomes the first 20 bytes
@@ -234,6 +236,19 @@ pub enum Compute {
     Gpu,
     /// GPU and CPU together; fail if the GPU is unusable
     Hybrid,
+}
+
+fn parse_factory(s: &str) -> Result<[u8; 20], String> {
+    let named = FACTORIES
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(s));
+    match named {
+        Some((_, address)) => Ok(*address),
+        None => parse_fixed::<20>(s).map_err(|e| {
+            let names: Vec<_> = FACTORIES.iter().map(|(name, _)| *name).collect();
+            format!("{e}; expected an address or one of {}", names.join(", "))
+        }),
+    }
 }
 
 fn parse_hook_flags(s: &str) -> Result<u16, String> {
@@ -747,7 +762,7 @@ mod tests {
         assert_eq!(forced.plan.guard, Guard::CreateX { chain_id: None });
         assert_eq!(forced.plan.factory, parse_fixed::<20>(FACTORY).unwrap());
 
-        // a salt tied to no caller
+        // a salt tied to no caller, and factories by name
         let open = config(&["-s", "create3", "--guard", "createx-open", "--prefix", "00"]).unwrap();
         assert_eq!(open.plan.guard, Guard::CreateXOpen { chain_id: None });
         assert_eq!((open.plan.factory, open.plan.caller), (CREATEX, [0; 20]));
@@ -763,6 +778,20 @@ mod tests {
         ])
         .unwrap_err()
         .contains("--caller does not apply"));
+
+        let named = config(&["-s", "create3", "-f", "arachnid", "--prefix", "00"]).unwrap();
+        assert_eq!(named.plan.factory, parse_fixed::<20>(FACTORY).unwrap());
+        assert_eq!(named.plan.guard, Guard::None);
+        let named = config(&[
+            "-s", "create2", "-f", "CreateX", "-c", CALLER, "-i", HASH, "--prefix", "00",
+        ])
+        .unwrap();
+        assert_eq!(named.plan.guard, Guard::CreateX { chain_id: None });
+        assert!(
+            config(&["-s", "create3", "-f", "nonesuch", "--prefix", "00"])
+                .unwrap_err()
+                .contains("one of createx, arachnid")
+        );
 
         assert!(config(&[
             "-s",

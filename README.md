@@ -52,6 +52,8 @@ The salt is `--caller` (20 bytes, zero when omitted) followed by 12 mined bytes.
 
 `--guard createx-open` mines the CreateX salts that start with the zero address in place of a caller (with `--chain-id`, byte 20 is `0x01` and the address is bound to that chain). CreateX accepts such a salt from anyone, so whoever sees it can deploy to the address first, and with CREATE3 they can deploy different code there. Use it only when that is acceptable; saltmill prints a warning when it mines one.
 
+`--factory` also takes a name in place of an address: `createx`, `arachnid` (the deterministic deployment proxy), `safe-singleton`, `erc2470` and `immutable-create2`. The last only accepts salts that start with the caller or with zeros, which is the layout `--caller` produces.
+
 The CreateX guard is applied whenever the factory is CreateX, because CreateX always applies it; `--guard none|createx` overrides that for forks and other deployments. `--proxy-init-code-hash` covers CREATE3 factories with a different proxy.
 
 ### Targets

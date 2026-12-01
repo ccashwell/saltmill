@@ -26,6 +26,47 @@ pub const CREATEX: [u8; 20] = [
     0xc2, 0x8b, 0xa5, 0xed,
 ];
 
+/// Factories that can be named instead of given by address. Each has code
+/// at this address on mainnet (`cast code`, 2026-12-01). All but CreateX
+/// pass the salt to CREATE2 as given.
+pub const FACTORIES: [(&str, [u8; 20]); 5] = [
+    ("createx", CREATEX),
+    // Arachnid's deterministic deployment proxy, which `forge` deploys through
+    // 0x4e59b44847b379578588920cA78FbF26c0B4956C
+    (
+        "arachnid",
+        [
+            0x4e, 0x59, 0xb4, 0x48, 0x47, 0xb3, 0x79, 0x57, 0x85, 0x88, 0x92, 0x0c, 0xa7, 0x8f,
+            0xbf, 0x26, 0xc0, 0xb4, 0x95, 0x6c,
+        ],
+    ),
+    // the Safe singleton factory: 0x914d7Fec6aaC8cd542e72Bca78B30650d45643d7
+    (
+        "safe-singleton",
+        [
+            0x91, 0x4d, 0x7f, 0xec, 0x6a, 0xac, 0x8c, 0xd5, 0x42, 0xe7, 0x2b, 0xca, 0x78, 0xb3,
+            0x06, 0x50, 0xd4, 0x56, 0x43, 0xd7,
+        ],
+    ),
+    // the ERC-2470 singleton factory: 0xce0042B868300000d44A59004Da54A005ffdcf9f
+    (
+        "erc2470",
+        [
+            0xce, 0x00, 0x42, 0xb8, 0x68, 0x30, 0x00, 0x00, 0xd4, 0x4a, 0x59, 0x00, 0x4d, 0xa5,
+            0x4a, 0x00, 0x5f, 0xfd, 0xcf, 0x9f,
+        ],
+    ),
+    // 0age's ImmutableCreate2Factory, which only takes a salt whose first 20
+    // bytes are the caller or zero: 0x0000000000FFe8B47B3e2130213B802212439497
+    (
+        "immutable-create2",
+        [
+            0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xe8, 0xb4, 0x7b, 0x3e, 0x21, 0x30, 0x21, 0x3b,
+            0x80, 0x22, 0x12, 0x43, 0x94, 0x97,
+        ],
+    ),
+];
+
 /// The CREATE3 proxy init code used by CreateX, solmate and Solady:
 /// `67363d3d37363d34f03d5260086018f3`. Its hash is pinned by a test.
 pub const CREATE3_PROXY_INIT_CODE: [u8; 16] = [
@@ -328,6 +369,20 @@ pub(crate) mod tests {
             parse_fixed::<32>("0x21c35dbe1b344a2488cf3321d6ce542f8e9f305544ff09e4993a62319a497c1f")
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn named_factories_are_the_published_addresses() {
+        let published = [
+            "0xba5Ed099633D3B313e4D5F7bdc1305d3c28ba5Ed",
+            "0x4e59b44847b379578588920cA78FbF26c0B4956C",
+            "0x914d7Fec6aaC8cd542e72Bca78B30650d45643d7",
+            "0xce0042B868300000d44A59004Da54A005ffdcf9f",
+            "0x0000000000FFe8B47B3e2130213B802212439497",
+        ];
+        for ((_, address), expected) in FACTORIES.iter().zip(published) {
+            assert_eq!(checksum(address), expected);
+        }
     }
 
     #[test]
